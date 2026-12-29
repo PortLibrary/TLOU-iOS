@@ -1,0 +1,15 @@
+.DS_Store
+/upstream/
+/build-ios/
+/app/out/
+/app/runtime/kit/
+/qa/*.xcodeproj/
+/qa/out/
+*.ipa
+*.pkg
+*.psarc
+eboot.bin
+param.sfo
+guest_image.bin
+*.mobileprovision
+*.p12

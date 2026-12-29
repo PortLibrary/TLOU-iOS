@@ -1,0 +1,3269 @@
+diff --git a/ios/build-runtime.sh b/ios/build-runtime.sh
+new file mode 100755
+index 0000000..0abc97c
+--- /dev/null
++++ b/ios/build-runtime.sh
+@@ -0,0 +1,28 @@
++#!/bin/bash
++# Compiles the whole runtime for iPhone, without any game code.
++# Usage: ios/build-runtime.sh [name filter]     objects and logs go to $OUT
++# Files in ios/ replace the Mac files named in ios/replaced.txt.
++set -uo pipefail
++ROOT="$(cd "$(dirname "$0")/.." && pwd)"; cd "$ROOT"
++OUT="${OUT:-$ROOT/../../build-ios/runtime}"; DEPS="${DEPS:-$ROOT/../../build-ios/deps}"; mkdir -p "$OUT"
++K=iphoneos; T=arm64-apple-ios18.0 # PLATFORM=sim: for the simulator tests
++[ "${PLATFORM:-}" = sim ] && { K=iphonesimulator; T=arm64-apple-ios18.0-simulator; }
++SDK="$(xcrun --sdk $K --show-sdk-path)"; CC="$(xcrun --sdk $K -f clang)"
++G=3rdparty/gcn-recompiler
++FLAGS=(-target $T -ffile-prefix-map="$(cd "$ROOT/../.." && pwd)"=. -isysroot "$SDK" -DRECOMP_ARM64_ASM=1 -O2 -ffp-contract=off -fvisibility=hidden
++  -Wno-parentheses-equality -I"$ROOT/../../ios-compat" -Iios -Iios/compat -I"$ROOT/../../app" -I$G/include -I$G/src -I3rdparty/spirv-cross -I3rdparty/libatrac9/C/src
++  -I3rdparty/minimp3 -I"$DEPS/include" -I"$DEPS/include/freetype2")
++[ -n "${EXTRA:-}" ] && FLAGS+=(-I"$EXTRA" -DSIM_METAL_NAMES=1)
++while IFS= read -r d; do FLAGS+=(-I"$d"); done < <(find pkg/runtime -type d)
++for d in $G/externals/*/include; do FLAGS+=(-I"$d"); done
++one() {
++  local f="$1" o; o="$OUT/$(echo "$f" | tr / _).o"; shift
++  local extra=(); case "$f" in *.m) extra=(-fobjc-arc);; *.mm) extra=(-fobjc-arc -std=c++17);; *.cpp) extra=(-std=c++17);; esac
++  if [ -f "$o" ] && [ "$o" -nt "$f" ] && ! grep -q . < <(tr -d '\\' < "$o.d" 2>/dev/null | tr ' ' '\n' | grep -E '^(pkg|ios|/.*ios-compat)' | while read -r h; do [ "$h" -nt "$o" ] && echo x; done); then echo "ok   $f"; return; fi
++  if "$CC" "$@" "${extra[@]+"${extra[@]}"}" -MD -MF "$o.d" -c "$f" -o "$o" 2> "$o.log"; then echo "ok   $f"; else rm -f "$o"; echo "FAIL $f"; fi
++}
++export -f one; export OUT CC
++{ find pkg/runtime -type f \( -name '*.c' -o -name '*.m' -o -name '*.mm' -o -name '*.cpp' -o -name '*.S' -o -name '*.s' \) | grep -vxFf ios/replaced.txt
++  find ios -maxdepth 1 -type f \( -name '*.c' -o -name '*.m' -o -name '*.mm' -o -name '*.cpp' \); } | grep -E "${1:-.}" | sort \
++  | xargs -P "$(( $(sysctl -n hw.perflevel0.physicalcpu) ))" -I{} bash -c 'f="$1"; shift; one "$f" "$@"' _ {} "${FLAGS[@]}" | sort > "$OUT/result.txt"
++grep '^FAIL' "$OUT/result.txt"; echo "$(grep -c '^ok' "$OUT/result.txt") ok, $(grep -c '^FAIL' "$OUT/result.txt") failed"
+diff --git a/ios/check-mac.sh b/ios/check-mac.sh
+new file mode 100755
+index 0000000..d32a370
+--- /dev/null
++++ b/ios/check-mac.sh
+@@ -0,0 +1,17 @@
++#!/bin/bash
++# Checks that the files changed for iOS still compile for the Mac. Logs go to $1.
++set -u
++cd "$(dirname "$0")/.."; LOGS="${1:?log folder}"; mkdir -p "$LOGS"
++G=3rdparty/gcn-recompiler
++FLAGS=(-target arm64-apple-macosx13.0 -mcpu=apple-m1 -isysroot "$(xcrun --sdk macosx --show-sdk-path)" -DRECOMP_ARM64_ASM=1
++  -Wno-parentheses-equality -fsyntax-only -I$G/include -I$G/src)
++while IFS= read -r d; do FLAGS+=(-I"$d"); done < <(find pkg/runtime -type d)
++check() {
++  local f="$1" log="$LOGS/$(basename "$1").log"; shift
++  case "$f" in *.m) set -- "$@" -fobjc-arc;; esac
++  if clang "$@" "$f" 2> "$log"; then echo "ok   $f"; else echo "FAIL $f"; head -5 "$log"; fi
++}
++export -f check; export LOGS
++git diff --name-only upstream-base -- pkg | grep -E '\.(c|m)$' \
++  | xargs -P 6 -I{} bash -c 'f="$1"; shift; check "$f" "$@"' _ {} "${FLAGS[@]}" | tee "$LOGS/result.txt"
++! grep -q '^FAIL' "$LOGS/result.txt"
+diff --git a/ios/compat/IOKit/hidsystem/IOLLEvent.h b/ios/compat/IOKit/hidsystem/IOLLEvent.h
+new file mode 100644
+index 0000000..04e1338
+--- /dev/null
++++ b/ios/compat/IOKit/hidsystem/IOLLEvent.h
+@@ -0,0 +1,6 @@
++// The modifier key bits ps4_pad.m reads (macOS IOLLEvent.h); the iOS SDK has no such header.
++#pragma once
++#define NX_DEVICELSHIFTKEYMASK 0x00000002
++#define NX_DEVICERSHIFTKEYMASK 0x00000004
++#define NX_DEVICELALTKEYMASK 0x00000020
++#define NX_DEVICERALTKEYMASK 0x00000040
+diff --git a/ios/compat/curl/curl.h b/ios/compat/curl/curl.h
+new file mode 100644
+index 0000000..48d2892
+--- /dev/null
++++ b/ios/compat/curl/curl.h
+@@ -0,0 +1,77 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++// The part of libcurl's easy interface that ps4_http_transport.c uses, over NSURLSession
++// (ios/ios_curl.m): iOS has no system libcurl. Names and meanings follow libcurl; the values are
++// this header's own.
++#pragma once
++#include <stdint.h>
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++typedef struct IosCurl CURL;
++typedef int64_t curl_off_t;
++
++typedef enum {
++    CURLE_OK = 0,
++    CURLE_FAILED_INIT,
++    CURLE_COULDNT_RESOLVE_PROXY,
++    CURLE_COULDNT_RESOLVE_HOST,
++    CURLE_COULDNT_CONNECT,
++    CURLE_WRITE_ERROR,
++    CURLE_OPERATION_TIMEDOUT,
++    CURLE_SEND_ERROR,
++    CURLE_RECV_ERROR,
++    CURLE_GOT_NOTHING,
++    CURLE_PARTIAL_FILE,
++    CURLE_SSL_CONNECT_ERROR,
++    CURLE_SSL_CERTPROBLEM,
++    CURLE_SSL_CIPHER,
++    CURLE_SSL_CACERT_BADFILE,
++    CURLE_PEER_FAILED_VERIFICATION,
++    CURLE_ABORTED_BY_CALLBACK,
++    CURLE_TOO_MANY_REDIRECTS,
++    CURLE_UNSUPPORTED_PROTOCOL,
++} CURLcode;
++
++typedef enum {
++    CURLOPT_URL,
++    CURLOPT_NOSIGNAL,
++    CURLOPT_FOLLOWLOCATION, // only 0: redirects are returned to the caller
++    CURLOPT_PROXY,          // only "": no proxy
++    CURLOPT_HTTPHEADER,
++    CURLOPT_WRITEFUNCTION,
++    CURLOPT_WRITEDATA,
++    CURLOPT_HEADERFUNCTION,
++    CURLOPT_HEADERDATA,
++    CURLOPT_CONNECTTIMEOUT,
++    CURLOPT_LOW_SPEED_LIMIT,
++    CURLOPT_LOW_SPEED_TIME,
++    CURLOPT_SSL_VERIFYPEER,
++    CURLOPT_SSL_VERIFYHOST,
++    CURLOPT_HTTPGET,
++    CURLOPT_NOBODY,
++    CURLOPT_CUSTOMREQUEST,
++    CURLOPT_POSTFIELDS, // not copied, as in libcurl
++    CURLOPT_POSTFIELDSIZE_LARGE,
++} CURLoption;
++
++typedef enum { CURLINFO_RESPONSE_CODE } CURLINFO;
++#define CURL_GLOBAL_DEFAULT 0
++
++struct curl_slist {
++    char *data;
++    struct curl_slist *next;
++};
++struct curl_slist *curl_slist_append(struct curl_slist *list, const char *line);
++void curl_slist_free_all(struct curl_slist *list);
++
++CURLcode curl_global_init(long flags);
++CURL *curl_easy_init(void);
++CURLcode curl_easy_setopt(CURL *c, CURLoption option, ...);
++CURLcode curl_easy_perform(CURL *c); // blocks; the callbacks run on the calling thread
++CURLcode curl_easy_getinfo(CURL *c, CURLINFO info, ...);
++void curl_easy_cleanup(CURL *c);
++
++#ifdef __cplusplus
++}
++#endif
+diff --git a/ios/compat/net/route.h b/ios/compat/net/route.h
+new file mode 100644
+index 0000000..6a84b3e
+--- /dev/null
++++ b/ios/compat/net/route.h
+@@ -0,0 +1,35 @@
++// The part of the BSD routing socket interface that ps4_netctl.c uses to ask for the default
++// gateway. The iOS SDK leaves the header out; the kernel answers the same messages.
++#pragma once
++#include <stdint.h>
++#include <sys/types.h>
++
++#define RTF_UP 0x1
++#define RTF_GATEWAY 0x2
++#define RTM_VERSION 5
++#define RTM_GET 0x4
++#define RTA_DST 0x1
++#define RTA_GATEWAY 0x2
++#define RTA_NETMASK 0x4
++#define RTAX_GATEWAY 1
++#define RTAX_MAX 8
++
++struct rt_metrics {
++    uint32_t values[14];
++};
++
++struct rt_msghdr {
++    unsigned short rtm_msglen;
++    unsigned char rtm_version;
++    unsigned char rtm_type;
++    unsigned short rtm_index;
++    int rtm_flags;
++    int rtm_addrs;
++    pid_t rtm_pid;
++    int rtm_seq;
++    int rtm_errno;
++    int rtm_use;
++    uint32_t rtm_inits;
++    struct rt_metrics rtm_rmx;
++};
++_Static_assert(sizeof(struct rt_msghdr) == 92, "routing message layout");
+diff --git a/ios/ios_audio.h b/ios/ios_audio.h
+new file mode 100644
+index 0000000..bf82dd6
+--- /dev/null
++++ b/ios/ios_audio.h
+@@ -0,0 +1,12 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++#pragma once
++#ifdef __cplusplus
++extern "C" {
++#endif
++// Starts the app's audio session for game sound (once). rate: the mix's sample rate, 0 = any.
++void ios_audio_session_start(double rate);
++// Frames per render callback at `rate`, 0 when unknown.
++unsigned ios_audio_period_frames(double rate);
++#ifdef __cplusplus
++}
++#endif
+diff --git a/ios/ios_audio.m b/ios/ios_audio.m
+new file mode 100644
+index 0000000..b8d7a3a
+--- /dev/null
++++ b/ios/ios_audio.m
+@@ -0,0 +1,36 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++// The audio session behind the RemoteIO units of libSceAudioOut and the music player.
++#import <AVFAudio/AVFAudio.h>
++#include "ios_audio.h"
++#include <math.h>
++#include <stdio.h>
++
++void ios_audio_session_start(double rate) {
++    static dispatch_once_t once;
++    dispatch_once(&once, ^{
++        AVAudioSession *s = [AVAudioSession sharedInstance];
++        NSError *err = nil;
++        // Playback: the game is heard with the ring switch off, like other games' own sound.
++        if (![s setCategory:AVAudioSessionCategoryPlayback error:&err])
++            fprintf(stderr, "[ios-audio] category: %s\n", err.localizedDescription.UTF8String);
++        if (rate > 0) {
++            [s setPreferredSampleRate:rate error:nil];
++            [s setPreferredIOBufferDuration:256.0 / rate error:nil]; // the console's audio grain
++        }
++        if (![s setActive:YES error:&err])
++            fprintf(stderr, "[ios-audio] activate: %s\n", err.localizedDescription.UTF8String);
++        // A call or an alarm stops the session; it does not come back by itself. The units resume
++        // rendering once it is active again.
++        [[NSNotificationCenter defaultCenter]
++            addObserverForName:AVAudioSessionInterruptionNotification object:s queue:nil
++                    usingBlock:^(NSNotification *n) {
++                        if ([n.userInfo[AVAudioSessionInterruptionTypeKey] unsignedIntegerValue] ==
++                            AVAudioSessionInterruptionTypeEnded)
++                            [[AVAudioSession sharedInstance] setActive:YES error:nil];
++                    }];
++    });
++}
++
++unsigned ios_audio_period_frames(double rate) {
++    return (unsigned)lround([AVAudioSession sharedInstance].IOBufferDuration * rate);
++}
+diff --git a/ios/ios_curl.m b/ios/ios_curl.m
+new file mode 100644
+index 0000000..ee8d04d
+--- /dev/null
++++ b/ios/ios_curl.m
+@@ -0,0 +1,251 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++// See compat/curl/curl.h. One NSURLSession task per transfer.
++//
++// Differences from libcurl that the caller can see:
++//  * NSURLSession undoes a gzip, deflate or br Content-Encoding itself. The body then no longer
++//    matches the header, so Content-Encoding and Content-Length are dropped from the header lines
++//    whenever the body arrives decoded, and the title gets the plain body.
++//  * plain http:// needs NSAllowsArbitraryLoads in the app's Info.plist.
++//  * response headers with the same name arrive joined with ", ".
++#import <Foundation/Foundation.h>
++#include <curl/curl.h>
++#include <stdarg.h>
++#include <stdlib.h>
++#include <string.h>
++
++typedef size_t (*TransferCallback)(char *data, size_t size, size_t count, void *user);
++
++struct IosCurl {
++    char *url, *custom_method;
++    struct curl_slist *headers; // the caller's
++    TransferCallback on_body, on_header;
++    void *body_user, *header_user;
++    long connect_s, stall_s;
++    bool verify, get, head, post;
++    const void *body;
++    curl_off_t body_size;
++    long status;
++};
++
++struct curl_slist *curl_slist_append(struct curl_slist *list, const char *line) {
++    struct curl_slist *item = calloc(1, sizeof(*item));
++    if (!item || !(item->data = strdup(line))) {
++        free(item);
++        return NULL;
++    }
++    if (!list) return item;
++    struct curl_slist *last = list;
++    while (last->next) last = last->next;
++    last->next = item;
++    return list;
++}
++
++void curl_slist_free_all(struct curl_slist *list) {
++    while (list) {
++        struct curl_slist *next = list->next;
++        free(list->data);
++        free(list);
++        list = next;
++    }
++}
++
++CURLcode curl_global_init(long flags) {
++    (void)flags;
++    return CURLE_OK;
++}
++
++CURL *curl_easy_init(void) {
++    CURL *c = calloc(1, sizeof(*c));
++    if (c) c->verify = true;
++    return c;
++}
++
++void curl_easy_cleanup(CURL *c) {
++    if (!c) return;
++    free(c->url);
++    free(c->custom_method);
++    free(c);
++}
++
++CURLcode curl_easy_setopt(CURL *c, CURLoption option, ...) {
++    va_list ap;
++    va_start(ap, option);
++    switch (option) {
++    case CURLOPT_URL:
++        free(c->url);
++        c->url = strdup(va_arg(ap, const char *));
++        break;
++    case CURLOPT_CUSTOMREQUEST:
++        free(c->custom_method);
++        c->custom_method = strdup(va_arg(ap, const char *));
++        break;
++    case CURLOPT_HTTPHEADER: c->headers = va_arg(ap, struct curl_slist *); break;
++    case CURLOPT_WRITEFUNCTION: c->on_body = va_arg(ap, TransferCallback); break;
++    case CURLOPT_WRITEDATA: c->body_user = va_arg(ap, void *); break;
++    case CURLOPT_HEADERFUNCTION: c->on_header = va_arg(ap, TransferCallback); break;
++    case CURLOPT_HEADERDATA: c->header_user = va_arg(ap, void *); break;
++    case CURLOPT_CONNECTTIMEOUT: c->connect_s = va_arg(ap, long); break;
++    case CURLOPT_LOW_SPEED_TIME: c->stall_s = va_arg(ap, long); break;
++    case CURLOPT_SSL_VERIFYPEER: c->verify = va_arg(ap, long) != 0; break;
++    case CURLOPT_HTTPGET: c->get = va_arg(ap, long) != 0; break;
++    case CURLOPT_NOBODY: c->head = va_arg(ap, long) != 0; break;
++    case CURLOPT_POSTFIELDS:
++        c->body = va_arg(ap, const void *);
++        c->post = true;
++        break;
++    case CURLOPT_POSTFIELDSIZE_LARGE: c->body_size = va_arg(ap, curl_off_t); break;
++    case CURLOPT_NOSIGNAL:
++    case CURLOPT_FOLLOWLOCATION:
++    case CURLOPT_PROXY:
++    case CURLOPT_LOW_SPEED_LIMIT:
++    case CURLOPT_SSL_VERIFYHOST: // goes with VERIFYPEER in this caller
++        break;
++    }
++    va_end(ap);
++    return CURLE_OK;
++}
++
++CURLcode curl_easy_getinfo(CURL *c, CURLINFO info, ...) {
++    va_list ap;
++    va_start(ap, info);
++    if (info == CURLINFO_RESPONSE_CODE) *va_arg(ap, long *) = c->status;
++    va_end(ap);
++    return CURLE_OK;
++}
++
++@interface IosTransfer : NSObject <NSURLSessionDataDelegate>
++@property(nonatomic) BOOL verify;
++@property(nonatomic) NSMutableData *body;
++@property(nonatomic) NSHTTPURLResponse *response;
++@property(nonatomic) NSError *error;
++@property(nonatomic) dispatch_semaphore_t finished;
++@end
++
++@implementation IosTransfer
++
++- (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task
++    willPerformHTTPRedirection:(NSHTTPURLResponse *)response newRequest:(NSURLRequest *)request
++             completionHandler:(void (^)(NSURLRequest *))done {
++    done(nil); // the caller follows redirects by the console's rules
++}
++
++- (void)URLSession:(NSURLSession *)session didReceiveChallenge:(NSURLAuthenticationChallenge *)challenge
++    completionHandler:(void (^)(NSURLSessionAuthChallengeDisposition, NSURLCredential *))done {
++    SecTrustRef trust = challenge.protectionSpace.serverTrust;
++    if (!self.verify && trust &&
++        [challenge.protectionSpace.authenticationMethod isEqualToString:NSURLAuthenticationMethodServerTrust]) {
++        done(NSURLSessionAuthChallengeUseCredential, [NSURLCredential credentialForTrust:trust]);
++        return;
++    }
++    done(NSURLSessionAuthChallengePerformDefaultHandling, nil);
++}
++
++- (void)URLSession:(NSURLSession *)session dataTask:(NSURLSessionDataTask *)task didReceiveData:(NSData *)data {
++    [self.body appendData:data];
++}
++
++- (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task didCompleteWithError:(NSError *)error {
++    self.error = error;
++    if ([task.response isKindOfClass:NSHTTPURLResponse.class]) self.response = (NSHTTPURLResponse *)task.response;
++    dispatch_semaphore_signal(self.finished);
++}
++
++@end
++
++static CURLcode error_code(NSError *e) {
++    if (![e.domain isEqualToString:NSURLErrorDomain]) return CURLE_RECV_ERROR;
++    switch (e.code) {
++    case NSURLErrorTimedOut: return CURLE_OPERATION_TIMEDOUT;
++    case NSURLErrorCannotFindHost:
++    case NSURLErrorDNSLookupFailed:
++    case NSURLErrorNotConnectedToInternet: return CURLE_COULDNT_RESOLVE_HOST;
++    case NSURLErrorCannotConnectToHost: return CURLE_COULDNT_CONNECT;
++    case NSURLErrorNetworkConnectionLost: return CURLE_RECV_ERROR;
++    case NSURLErrorBadServerResponse:
++    case NSURLErrorZeroByteResource: return CURLE_GOT_NOTHING;
++    case NSURLErrorSecureConnectionFailed: return CURLE_SSL_CONNECT_ERROR;
++    case NSURLErrorServerCertificateHasBadDate:
++    case NSURLErrorServerCertificateUntrusted:
++    case NSURLErrorServerCertificateHasUnknownRoot:
++    case NSURLErrorServerCertificateNotYetValid: return CURLE_PEER_FAILED_VERIFICATION;
++    case NSURLErrorClientCertificateRejected:
++    case NSURLErrorClientCertificateRequired: return CURLE_SSL_CERTPROBLEM;
++    case NSURLErrorCancelled: return CURLE_ABORTED_BY_CALLBACK;
++    case NSURLErrorBadURL:
++    case NSURLErrorUnsupportedURL: return CURLE_UNSUPPORTED_PROTOCOL;
++    default: return CURLE_RECV_ERROR;
++    }
++}
++
++static void add_headers(NSMutableURLRequest *req, const struct curl_slist *lines) {
++    for (const struct curl_slist *l = lines; l; l = l->next) {
++        NSString *line = [NSString stringWithUTF8String:l->data];
++        const NSRange colon = [line rangeOfString:@":"];
++        if (colon.location != NSNotFound) {
++            NSString *value = [[line substringFromIndex:colon.location + 1]
++                stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
++            // "Name:" keeps libcurl from adding its own header (see the body below).
++            if (value.length) [req addValue:value forHTTPHeaderField:[line substringToIndex:colon.location]];
++        } else if ([line hasSuffix:@";"]) { // "Name;": an empty header
++            [req setValue:@"" forHTTPHeaderField:[line substringToIndex:line.length - 1]];
++        }
++    }
++}
++
++static bool give(TransferCallback fn, void *user, const void *data, size_t n) {
++    return !fn || n == 0 || fn((char *)data, 1, n, user) == n;
++}
++
++CURLcode curl_easy_perform(CURL *c) {
++    @autoreleasepool {
++        NSURL *url = c->url ? [NSURL URLWithString:@(c->url)] : nil;
++        if (!url) return CURLE_UNSUPPORTED_PROTOCOL;
++        NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url];
++        req.HTTPMethod = c->custom_method ? @(c->custom_method) : c->head ? @"HEAD" : c->post ? @"POST" : @"GET";
++        // How long the transfer may go without data, the connection included.
++        const long idle = c->stall_s > c->connect_s ? c->stall_s : c->connect_s;
++        req.timeoutInterval = idle > 0 ? idle : 120;
++        req.HTTPShouldHandleCookies = NO;
++        add_headers(req, c->headers);
++        if (c->post) {
++            req.HTTPBody = [NSData dataWithBytes:c->body length:(NSUInteger)c->body_size];
++            // NSURLSession always sends a Content-Type with a body, a form one if none is set. libcurl
++            // would send no header here; an empty one is the closest that does not name a wrong type.
++            if (![req valueForHTTPHeaderField:@"Content-Type"]) [req setValue:@"" forHTTPHeaderField:@"Content-Type"];
++        }
++
++        NSURLSessionConfiguration *cfg = NSURLSessionConfiguration.ephemeralSessionConfiguration;
++        cfg.URLCache = nil;
++        cfg.connectionProxyDictionary = @{};
++        cfg.waitsForConnectivity = NO;
++        IosTransfer *t = [IosTransfer new];
++        t.verify = c->verify;
++        t.body = [NSMutableData data];
++        t.finished = dispatch_semaphore_create(0);
++        NSURLSession *session = [NSURLSession sessionWithConfiguration:cfg delegate:t delegateQueue:nil];
++        [[session dataTaskWithRequest:req] resume];
++        dispatch_semaphore_wait(t.finished, DISPATCH_TIME_FOREVER);
++        [session finishTasksAndInvalidate];
++        if (t.error) return error_code(t.error);
++        if (!t.response) return CURLE_GOT_NOTHING;
++
++        c->status = t.response.statusCode;
++        NSDictionary<NSString *, NSString *> *fields = t.response.allHeaderFields;
++        NSString *encoding = [t.response valueForHTTPHeaderField:@"Content-Encoding"].lowercaseString;
++        // A body that still starts with the gzip magic was not decoded: the caller inflates it.
++        const uint8_t *b = t.body.bytes;
++        const bool still_gzip = t.body.length > 2 && b[0] == 0x1f && b[1] == 0x8b;
++        const bool decoded = encoding.length && ![encoding isEqualToString:@"identity"] && t.body.length && !still_gzip;
++        NSString *first = [NSString stringWithFormat:@"HTTP/1.1 %ld\r\n", (long)c->status];
++        if (!give(c->on_header, c->header_user, first.UTF8String, strlen(first.UTF8String))) return CURLE_WRITE_ERROR;
++        for (NSString *name in fields) {
++            if (decoded && ([name caseInsensitiveCompare:@"Content-Encoding"] == NSOrderedSame ||
++                            [name caseInsensitiveCompare:@"Content-Length"] == NSOrderedSame))
++                continue;
++            const char *line = [NSString stringWithFormat:@"%@: %@\r\n", name, fields[name]].UTF8String;
++            if (!give(c->on_header, c->header_user, line, strlen(line))) return CURLE_WRITE_ERROR;
++        }
++        if (!give(c->on_body, c->body_user, t.body.bytes, t.body.length)) return CURLE_WRITE_ERROR;
++        return CURLE_OK;
++    }
++}
+diff --git a/ios/ios_screen.h b/ios/ios_screen.h
+new file mode 100644
+index 0000000..1b0c392
+--- /dev/null
++++ b/ios/ios_screen.h
+@@ -0,0 +1,17 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++// Where the game picture goes in the iOS app.
++#pragma once
++#ifdef __OBJC__
++#import <UIKit/UIKit.h>
++#ifdef __cplusplus
++extern "C" {
++#endif
++// The view that gets the game picture as its first subview, filling it. Set it before the game
++// starts; without one the picture goes into the key window. Main thread.
++void ios_screen_set_host(UIView *host);
++// The view system dialogs are drawn over: the host, else the key window. Main thread.
++UIView *ios_screen_overlay_host(void);
++#ifdef __cplusplus
++}
++#endif
++#endif
+diff --git a/ios/ios_ui.h b/ios/ios_ui.h
+new file mode 100644
+index 0000000..79e1add
+--- /dev/null
++++ b/ios/ios_ui.h
+@@ -0,0 +1,51 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++// UIKit pieces for the console's system dialogs: a card over the game picture. The game keeps
++// running behind it and polls the dialog's status, as with the AppKit panels on the Mac.
++// Everything here is main thread only, except ios_ui_available.
++#pragma once
++#import <UIKit/UIKit.h>
++#include <stdbool.h>
++
++// False in runs without a player (PS4_RECOMP_HEADLESS).
++bool ios_ui_available(void);
++
++@interface IosCard : NSObject
++- (instancetype)initWithTitle:(NSString *)title;
++- (UILabel *)addText:(NSString *)text;                                // body text, centered
++- (UILabel *)addText:(NSString *)text size:(CGFloat)size bold:(BOOL)bold color:(UIColor *)color;
++- (void)addView:(UIView *)view;
++- (UIProgressView *)addProgress:(uint32_t)percent;
++// A button that opens a menu of the labels and shows the picked one.
++- (void)addChoice:(NSArray<NSString *> *)labels selected:(NSInteger)index;
++@property(nonatomic, readonly) NSInteger choice; // -1 without a choice
++// Buttons stand side by side in the order they are added.
++- (UIButton *)addButton:(NSString *)title primary:(BOOL)primary enabled:(BOOL)enabled action:(void (^)(void))action;
++- (void)show;
++- (void)close; // no action runs any more
++@property(nonatomic, readonly) BOOL closed;
++@end
++
++void ios_progress_set(UIProgressView *bar, uint32_t percent);
++
++// A card with a text field, for sceIme and sceImeDialog. Text and carets are in UTF-16 units.
++@interface IosTextCard : NSObject
++@property(nonatomic) uint32_t serial;
++@property(nonatomic, readonly) BOOL closed;
++@property(nonatomic, copy) void (^edited)(NSString *text, NSUInteger caret);
++@property(nonatomic, copy) void (^caretMoved)(NSUInteger caret);
++- (void)showTitle:(NSString *)title
++      placeholder:(NSString *)placeholder
++             text:(NSString *)text
++            caret:(NSUInteger)caret
++        maxLength:(NSUInteger)maxLength
++        multiline:(BOOL)multiline
++         password:(BOOL)password
++       enterLabel:(uint32_t)enterLabel // OrbisImeEnterLabel
++       closeTitle:(NSString *)closeTitle
++            enter:(void (^)(void))enter
++           cancel:(void (^)(void))cancel;
++// Changes by the game: neither block runs.
++- (void)setText:(NSString *)text caret:(NSUInteger)caret;
++- (void)setCaret:(NSUInteger)caret;
++- (void)close;
++@end
+diff --git a/ios/ios_ui.m b/ios/ios_ui.m
+new file mode 100644
+index 0000000..e2db0b7
+--- /dev/null
++++ b/ios/ios_ui.m
+@@ -0,0 +1,338 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++#import "ios_ui.h"
++#include "ios_screen.h"
++#include <stdio.h>
++#include <stdlib.h>
++
++bool ios_ui_available(void) { return getenv("PS4_RECOMP_HEADLESS") == NULL; }
++
++static UIColor *accent(void) { return [UIColor colorWithRed:0.10 green:0.42 blue:0.86 alpha:1]; }
++
++@implementation IosCard {
++    UIView *_cover; // takes the touches of the whole game picture while the card is up
++    UIView *_card;
++    UIStackView *_rows, *_buttons;
++    UIButton *_choiceButton;
++}
++
++- (instancetype)initWithTitle:(NSString *)title {
++    if (!(self = [super init])) return nil;
++    _choice = -1;
++    _cover = [UIView new];
++    _cover.backgroundColor = [UIColor colorWithWhite:0 alpha:0.45];
++    _cover.accessibilityViewIsModal = YES;
++    _cover.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
++    _card = [UIView new];
++    _card.backgroundColor = [UIColor colorWithRed:0.09 green:0.11 blue:0.15 alpha:0.97];
++    _card.layer.cornerRadius = 14;
++    _card.layer.cornerCurve = kCACornerCurveContinuous;
++    _rows = [UIStackView new];
++    _rows.axis = UILayoutConstraintAxisVertical;
++    _rows.spacing = 10;
++    _buttons = [UIStackView new];
++    _buttons.spacing = 10;
++    _buttons.distribution = UIStackViewDistributionFillEqually;
++    if (title.length) {
++        UILabel *l = [self addText:title size:17 bold:YES color:UIColor.whiteColor];
++        l.accessibilityTraits |= UIAccessibilityTraitHeader;
++    }
++    return self;
++}
++
++- (UILabel *)addText:(NSString *)text {
++    return [self addText:text size:15 bold:NO color:UIColor.whiteColor];
++}
++
++- (UILabel *)addText:(NSString *)text size:(CGFloat)size bold:(BOOL)bold color:(UIColor *)color {
++    UILabel *l = [UILabel new];
++    l.text = text;
++    l.numberOfLines = 0;
++    l.textAlignment = NSTextAlignmentCenter;
++    l.textColor = color;
++    l.font = bold ? [UIFont boldSystemFontOfSize:size] : [UIFont systemFontOfSize:size];
++    [_rows addArrangedSubview:l];
++    return l;
++}
++
++- (void)addView:(UIView *)view { [_rows addArrangedSubview:view]; }
++
++- (UIProgressView *)addProgress:(uint32_t)percent {
++    UIProgressView *bar = [[UIProgressView alloc] initWithProgressViewStyle:UIProgressViewStyleDefault];
++    bar.progressTintColor = accent();
++    bar.progress = MIN(percent, 100u) / 100.0f;
++    [_rows addArrangedSubview:bar];
++    return bar;
++}
++
++- (void)addChoice:(NSArray<NSString *> *)labels selected:(NSInteger)index {
++    if (!labels.count) return;
++    _choice = index >= 0 && index < (NSInteger)labels.count ? index : 0;
++    UIButtonConfiguration *look = UIButtonConfiguration.grayButtonConfiguration;
++    look.titleLineBreakMode = NSLineBreakByTruncatingTail;
++    look.image = [UIImage systemImageNamed:@"chevron.up.chevron.down"];
++    look.imagePlacement = NSDirectionalRectEdgeTrailing;
++    look.imagePadding = 8;
++    look.title = labels[(NSUInteger)_choice];
++    _choiceButton = [UIButton buttonWithConfiguration:look primaryAction:nil];
++    [_choiceButton.heightAnchor constraintGreaterThanOrEqualToConstant:44].active = YES;
++    [_choiceButton setContentCompressionResistancePriority:UILayoutPriorityDefaultLow
++                                                   forAxis:UILayoutConstraintAxisHorizontal];
++    __weak IosCard *weak = self;
++    NSArray<NSString *> *all = [labels copy];
++    // Built each time it opens, so the check mark is at the picked entry. Identical labels stay
++    // separate entries.
++    UIDeferredMenuElement *entries =
++        [UIDeferredMenuElement elementWithUncachedProvider:^(void (^done)(NSArray<UIMenuElement *> *)) {
++            NSMutableArray<UIMenuElement *> *items = [NSMutableArray array];
++            [all enumerateObjectsUsingBlock:^(NSString *label, NSUInteger i, BOOL *stop) {
++                UIAction *a = [UIAction actionWithTitle:label image:nil identifier:nil handler:^(UIAction *x) {
++                    [weak pick:(NSInteger)i label:label];
++                }];
++                IosCard *card = weak;
++                a.state = card && card.choice == (NSInteger)i ? UIMenuElementStateOn : UIMenuElementStateOff;
++                [items addObject:a];
++            }];
++            done(items);
++        }];
++    _choiceButton.menu = [UIMenu menuWithChildren:@[ entries ]];
++    _choiceButton.showsMenuAsPrimaryAction = YES;
++    [_rows addArrangedSubview:_choiceButton];
++}
++
++- (void)pick:(NSInteger)index label:(NSString *)label {
++    _choice = index;
++    UIButtonConfiguration *look = _choiceButton.configuration;
++    look.title = label;
++    _choiceButton.configuration = look;
++}
++
++- (UIButton *)addButton:(NSString *)title primary:(BOOL)primary enabled:(BOOL)enabled action:(void (^)(void))action {
++    UIButtonConfiguration *look = primary ? UIButtonConfiguration.filledButtonConfiguration
++                                          : UIButtonConfiguration.grayButtonConfiguration;
++    if (primary) look.baseBackgroundColor = accent();
++    look.title = title;
++    __weak IosCard *weak = self;
++    UIButton *b = [UIButton buttonWithConfiguration:look primaryAction:[UIAction actionWithHandler:^(UIAction *a) {
++        IosCard *card = weak;
++        if (card && !card.closed && action) action();
++    }]];
++    b.enabled = enabled;
++    [b.heightAnchor constraintGreaterThanOrEqualToConstant:44].active = YES;
++    [_buttons addArrangedSubview:b];
++    return b;
++}
++
++- (void)show {
++    UIView *host = ios_screen_overlay_host();
++    if (!host) {
++        fprintf(stderr, "[ios-ui] no view to show a dialog in\n");
++        return;
++    }
++    UIScrollView *scroll = [UIScrollView new]; // long messages on a phone in landscape
++    scroll.alwaysBounceVertical = NO;
++    for (UIView *v in @[ _cover, _card, scroll, _rows, _buttons ]) v.translatesAutoresizingMaskIntoConstraints = NO;
++    [host addSubview:_cover];
++    [_cover addSubview:_card];
++    [_card addSubview:scroll];
++    [scroll addSubview:_rows];
++    [_card addSubview:_buttons]; // outside the scroll view: always in reach
++    UILayoutGuide *room = [UILayoutGuide new]; // the part of the screen the keyboard leaves free
++    [_cover addLayoutGuide:room];
++    const CGFloat pad = 16;
++    NSLayoutConstraint *fit = [scroll.heightAnchor constraintEqualToAnchor:_rows.heightAnchor];
++    fit.priority = 249; // below every content priority: the card scrolls before a text is cut
++    NSLayoutConstraint *width = [_card.widthAnchor constraintEqualToConstant:480];
++    width.priority = UILayoutPriorityDefaultHigh;
++    [NSLayoutConstraint activateConstraints:@[
++        [_cover.leadingAnchor constraintEqualToAnchor:host.leadingAnchor],
++        [_cover.trailingAnchor constraintEqualToAnchor:host.trailingAnchor],
++        [_cover.topAnchor constraintEqualToAnchor:host.topAnchor],
++        [_cover.bottomAnchor constraintEqualToAnchor:host.bottomAnchor],
++        [room.topAnchor constraintEqualToAnchor:_cover.safeAreaLayoutGuide.topAnchor],
++        [room.bottomAnchor constraintEqualToAnchor:_cover.keyboardLayoutGuide.topAnchor],
++        [_card.centerXAnchor constraintEqualToAnchor:_cover.safeAreaLayoutGuide.centerXAnchor],
++        [_card.centerYAnchor constraintEqualToAnchor:room.centerYAnchor],
++        [_card.topAnchor constraintGreaterThanOrEqualToAnchor:room.topAnchor constant:8],
++        [_card.widthAnchor constraintLessThanOrEqualToAnchor:_cover.safeAreaLayoutGuide.widthAnchor constant:-32],
++        width,
++        [scroll.topAnchor constraintEqualToAnchor:_card.topAnchor constant:pad],
++        [_buttons.topAnchor constraintEqualToAnchor:scroll.bottomAnchor
++                                           constant:_buttons.arrangedSubviews.count ? 12 : 0],
++        [_buttons.leadingAnchor constraintEqualToAnchor:scroll.leadingAnchor],
++        [_buttons.trailingAnchor constraintEqualToAnchor:scroll.trailingAnchor],
++        [_buttons.bottomAnchor constraintEqualToAnchor:_card.bottomAnchor constant:-pad],
++        [scroll.leadingAnchor constraintEqualToAnchor:_card.leadingAnchor constant:pad],
++        [scroll.trailingAnchor constraintEqualToAnchor:_card.trailingAnchor constant:-pad],
++        [_rows.topAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.topAnchor],
++        [_rows.bottomAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.bottomAnchor],
++        [_rows.leadingAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.leadingAnchor],
++        [_rows.trailingAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.trailingAnchor],
++        [_rows.widthAnchor constraintEqualToAnchor:scroll.frameLayoutGuide.widthAnchor],
++        fit,
++    ]];
++    if (!_buttons.arrangedSubviews.count) [_buttons.heightAnchor constraintEqualToConstant:0].active = YES;
++    [_cover layoutIfNeeded];
++    [scroll flashScrollIndicators];
++    UIAccessibilityPostNotification(UIAccessibilityScreenChangedNotification, _card);
++}
++
++- (void)close {
++    _closed = YES;
++    [_cover removeFromSuperview];
++}
++
++@end
++
++void ios_progress_set(UIProgressView *bar, uint32_t percent) {
++    [bar setProgress:MIN(percent, 100u) / 100.0f animated:YES];
++}
++
++// --- Text entry ---------------------------------------------------------------------------
++
++static NSString *enter_title(uint32_t label) {
++    switch (label) {
++    case 1: return @"Send";
++    case 2: return @"Search";
++    case 3: return @"Go";
++    default: return @"OK";
++    }
++}
++
++static UIReturnKeyType enter_key(uint32_t label) {
++    switch (label) {
++    case 1: return UIReturnKeySend;
++    case 2: return UIReturnKeySearch;
++    case 3: return UIReturnKeyGo;
++    default: return UIReturnKeyDone;
++    }
++}
++
++@interface IosTextCard () <UITextFieldDelegate, UITextViewDelegate>
++@end
++
++@implementation IosTextCard {
++    IosCard *_card;
++    UITextField *_line; // one of the two
++    UITextView *_area;
++    NSUInteger _max;
++    BOOL _byGame;
++    void (^_enter)(void);
++}
++
++- (UIView<UITextInput> *)input { return _line ? (UIView<UITextInput> *)_line : (UIView<UITextInput> *)_area; }
++- (NSString *)text { return (_line ? _line.text : _area.text) ?: @""; }
++
++- (NSUInteger)caret {
++    UIView<UITextInput> *in = [self input];
++    UITextRange *r = in.selectedTextRange;
++    return r ? (NSUInteger)[in offsetFromPosition:in.beginningOfDocument toPosition:r.start] : [self text].length;
++}
++
++- (void)moveCaret:(NSUInteger)caret {
++    UIView<UITextInput> *in = [self input];
++    UITextPosition *p = [in positionFromPosition:in.beginningOfDocument
++                                          offset:(NSInteger)MIN(caret, [self text].length)];
++    if (p) in.selectedTextRange = [in textRangeFromPosition:p toPosition:p];
++}
++
++- (void)showTitle:(NSString *)title
++      placeholder:(NSString *)placeholder
++             text:(NSString *)text
++            caret:(NSUInteger)caret
++        maxLength:(NSUInteger)maxLength
++        multiline:(BOOL)multiline
++         password:(BOOL)password
++       enterLabel:(uint32_t)enterLabel
++       closeTitle:(NSString *)closeTitle
++            enter:(void (^)(void))enter
++           cancel:(void (^)(void))cancel {
++    _max = maxLength;
++    _enter = [enter copy];
++    _card = [[IosCard alloc] initWithTitle:title];
++    if (multiline && !password) { // a text view cannot hide what is typed
++        _area = [UITextView new];
++        _area.font = [UIFont systemFontOfSize:16];
++        _area.text = text;
++        _area.layer.cornerRadius = 8;
++        _area.backgroundColor = [UIColor colorWithWhite:1 alpha:0.1];
++        _area.textColor = UIColor.whiteColor;
++        _area.accessibilityLabel = placeholder.length ? placeholder : title;
++        [_area.heightAnchor constraintEqualToConstant:64].active = YES;
++        _area.delegate = self;
++        [_card addView:_area];
++    } else {
++        _line = [UITextField new];
++        _line.borderStyle = UITextBorderStyleRoundedRect;
++        _line.font = [UIFont systemFontOfSize:16];
++        _line.secureTextEntry = password;
++        _line.placeholder = placeholder;
++        _line.text = text;
++        _line.accessibilityLabel = placeholder.length ? placeholder : title;
++        _line.returnKeyType = enter_key(enterLabel);
++        [_line.heightAnchor constraintGreaterThanOrEqualToConstant:44].active = YES;
++        _line.delegate = self;
++        [_line addTarget:self action:@selector(changed) forControlEvents:UIControlEventEditingChanged];
++        [_card addView:_line];
++    }
++    [_card addButton:closeTitle primary:NO enabled:YES action:cancel];
++    [_card addButton:enter_title(enterLabel) primary:YES enabled:YES action:enter];
++    _byGame = YES;
++    [_card show];
++    [[self input] becomeFirstResponder];
++    [self moveCaret:caret];
++    _byGame = NO;
++}
++
++- (void)setText:(NSString *)text caret:(NSUInteger)caret {
++    _byGame = YES;
++    if (_line) _line.text = text;
++    else _area.text = text;
++    [self moveCaret:caret];
++    _byGame = NO;
++}
++
++- (void)setCaret:(NSUInteger)caret {
++    _byGame = YES;
++    [self moveCaret:caret];
++    _byGame = NO;
++}
++
++- (void)close {
++    _closed = YES;
++    [[self input] resignFirstResponder];
++    [_card close];
++}
++
++- (void)changed {
++    if (_closed || _byGame) return;
++    NSString *text = [self text];
++    // While a keyboard is composing (Japanese, Chinese) the text may run over; it is cut once done.
++    if (text.length > _max && ![self input].markedTextRange) {
++        const NSUInteger caret = [self caret];
++        [self setText:[text substringToIndex:_max] caret:caret];
++        text = [self text];
++    }
++    if (self.edited) self.edited(text, [self caret]);
++}
++
++// Typing moves the caret as well; looking at it after the pending text change keeps those from
++// counting as caret moves.
++- (void)selectionChanged {
++    if (_closed || _byGame) return;
++    __weak IosTextCard *weak = self;
++    dispatch_async(dispatch_get_main_queue(), ^{
++        IosTextCard *card = weak;
++        if (card && !card.closed && card.caretMoved) card.caretMoved([card caret]);
++    });
++}
++
++- (void)textViewDidChange:(UITextView *)view { [self changed]; }
++- (void)textViewDidChangeSelection:(UITextView *)view { [self selectionChanged]; }
++- (void)textFieldDidChangeSelection:(UITextField *)field { [self selectionChanged]; }
++
++- (BOOL)textFieldShouldReturn:(UITextField *)field {
++    if (!_closed && _enter) _enter();
++    return NO;
++}
++
++@end
+diff --git a/ios/link-check.sh b/ios/link-check.sh
+new file mode 100755
+index 0000000..ae720aa
+--- /dev/null
++++ b/ios/link-check.sh
+@@ -0,0 +1,21 @@
++#!/bin/bash
++# Links the compiled runtime for iPhone without a game, and lists what is still missing by group.
++set -euo pipefail
++cd "$(dirname "$0")/.."; B="${BUILD:-$PWD/../../build-ios}"; O="$B/link"; mkdir -p "$O/atrac9"
++SDK="$(xcrun --sdk iphoneos --show-sdk-path)"; CC="$(xcrun --sdk iphoneos -f clang++)"; T=(-target arm64-apple-ios18.0 -isysroot "$SDK")
++# FreeType guards the optional Apple HVF driver at runtime on iOS before 18.4.
++font_libs=(-lfreetype)
++if grep -q -- "-lhvf" "$B/deps/lib/pkgconfig/freetype2.pc"; then font_libs+=(-weak-lhvf); fi
++find 3rdparty/libatrac9/C/src -name '*.c' | xargs -P 6 -I{} sh -c 'o="$1/$(basename "$2" .c).o"; shift; f="$1"; shift; "$@" -c "$f" -o "$o"' _ "$O/atrac9" {} "$(xcrun --sdk iphoneos -f clang)" "${T[@]}" -O2 -std=c99
++"$CC" "${T[@]}" -O2 -std=c++17 -c ../../app/touch_input.cpp -o "$O/touch_input.o"
++"$CC" "${T[@]}" -dynamiclib -Wl,-dead_strip_dylibs -Wl,-undefined,dynamic_lookup -o "$O/runtime.dylib" "$B"/runtime/*.o "$O"/atrac9/*.o "$O/touch_input.o" \
++  "$B"/gcn/libgcn_recompiler.a "$B"/spirv/*.a \
++  -L"$B/deps/lib" -lavformat -lavcodec -lswscale -lswresample -lavutil "${font_libs[@]}" \
++  -lz -framework Foundation -framework UIKit -framework Metal -framework MetalFX -framework QuartzCore \
++  -framework GameController -framework CoreHaptics -framework AudioToolbox -framework AVFoundation -framework AVFAudio -framework ImageIO -framework VideoToolbox \
++  -framework CoreMedia -framework CoreVideo -framework CoreGraphics -framework CoreText -framework CoreFoundation -framework Security 2> "$O/link.log" || { cat "$O/link.log" >&2; exit 1; }
++echo "link exit 0"; head -20 "$O/link.log"
++xcrun nm -m "$O/runtime.dylib" | sed -En '/dynamically looked up/ { s/.*external _?//; s/ \(dynamically.*//p; }' | sort -u > "$O/missing.txt"
++echo "FFmpeg:   $(grep -cE '^(av|sws|swr)_|^avcodec|^avformat|^avio' "$O/missing.txt")"
++echo "FreeType: $(grep -cE '^(FT|HVF)_' "$O/missing.txt")"
++echo "Other:"; grep -vE '^(av|sws|swr)_|^avcodec|^avformat|^avio|^(FT|HVF)_' "$O/missing.txt" || true
+diff --git a/ios/replaced.txt b/ios/replaced.txt
+new file mode 100644
+index 0000000..bb3b066
+--- /dev/null
++++ b/ios/replaced.txt
+@@ -0,0 +1 @@
++#none
+diff --git a/ios/tests/http.c b/ios/tests/http.c
+new file mode 100644
+index 0000000..1bf1e96
+--- /dev/null
++++ b/ios/tests/http.c
+@@ -0,0 +1,44 @@
++// Runs the same requests through ps4_http_transport.c and prints the results, so the build with
++// libcurl and the one with ios_curl.m can be compared (http.sh).
++#include "ps4_http.h"
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++static int cmp(const void *a, const void *b) { return strcasecmp(*(char **)a, *(char **)b); }
++static void run(const char *name, int port, int method, const char *path, const char *body, const char *type, uint32_t recv_us) {
++    HttpSendPlan p; memset(&p, 0, sizeof p);
++    strcpy(p.scheme, "http"); p.host = strdup("127.0.0.1"); p.port = (uint16_t)port; p.path = strdup(path); p.method = method;
++    if (body) { p.body = (uint8_t *)strdup(body); p.body_size = strlen(body); }
++    ps4_http_headers_add(&p.headers, "X-Title", " tlou ");
++    ps4_http_headers_add(&p.headers, "X-Empty", "");
++    if (type) { p.content_type = strdup(type); ps4_http_headers_add(&p.headers, "Content-Type", type); }
++    p.settings.auto_redirect = p.settings.inflate_gzip = p.settings.accept_encoding_gzip = true;
++    p.settings.recv_timeout_us = p.settings.send_timeout_us = p.settings.connect_timeout_us = recv_us;
++    HttpResponse r; memset(&r, 0, sizeof r); uint32_t ev = 0;
++    int32_t rc = ps4_http_run_request(&p, &r, &ev);
++    printf("%s: rc=%08x status=%d size=%zu body=%.*s\n", name, (unsigned)rc, r.status_code, r.body_size, (int)r.body_size, r.body ? (char *)r.body : "");
++    char *lines[64]; int n = 0;
++    for (char *l = r.all_headers ? strtok(r.all_headers, "\r\n") : NULL; l && n < 64; l = strtok(NULL, "\r\n"))
++        if (strncasecmp(l, "Date:", 5) && strncasecmp(l, "Server:", 7)) lines[n++] = l;
++    qsort(lines, n, sizeof *lines, cmp);
++    for (int i = 0; i < n; i++) printf("   %s\n", lines[i]);
++}
++int main(int c, char **v) {
++    int port = atoi(v[1]);
++    run("get", port, ORBIS_HTTP_METHOD_GET, "/echo?a=1&b=%20x", NULL, NULL, 0);
++    run("post", port, ORBIS_HTTP_METHOD_POST, "/echo", "{\"x\":1}", "application/json", 0);
++    run("post-no-type", port, ORBIS_HTTP_METHOD_POST, "/echo", "raw", NULL, 0);
++    run("put", port, ORBIS_HTTP_METHOD_PUT, "/echo", "data", "text/plain", 0);
++    run("delete", port, ORBIS_HTTP_METHOD_DELETE, "/echo", NULL, NULL, 0);
++    run("head", port, ORBIS_HTTP_METHOD_HEAD, "/echo", NULL, NULL, 0);
++    run("gzip", port, ORBIS_HTTP_METHOD_GET, "/gzip", NULL, NULL, 0);
++    run("404", port, ORBIS_HTTP_METHOD_GET, "/404", NULL, NULL, 0);
++    run("302", port, ORBIS_HTTP_METHOD_GET, "/r/302", NULL, NULL, 0);
++    run("303-post", port, ORBIS_HTTP_METHOD_POST, "/r/303", "gone", "text/plain", 0);
++    run("302-post", port, ORBIS_HTTP_METHOD_POST, "/r/302", "stay", "text/plain", 0);
++    run("loop", port, ORBIS_HTTP_METHOD_GET, "/loop", NULL, NULL, 0);
++    run("timeout", port, ORBIS_HTTP_METHOD_GET, "/slow", NULL, NULL, 1500000);
++    run("closed", port, ORBIS_HTTP_METHOD_GET, "/close", NULL, NULL, 0);
++    run("refused", 1, ORBIS_HTTP_METHOD_GET, "/", NULL, NULL, 0);
++    return 0;
++}
+diff --git a/ios/tests/http.sh b/ios/tests/http.sh
+new file mode 100755
+index 0000000..7370202
+--- /dev/null
++++ b/ios/tests/http.sh
+@@ -0,0 +1,33 @@
++#!/bin/bash
++# Compares the HTTP transport over libcurl and over ios_curl.m on the Mac. $1: work folder
++set -eu
++cd "$(dirname "$0")/../.."; W="$1"; mkdir -p "$W"
++F=(-target arm64-apple-macosx13.0 -isysroot "$(xcrun --sdk macosx --show-sdk-path)" -Wno-parentheses-equality -O1 -g -DRECOMP_ARM64_ASM=1)
++while IFS= read -r d; do F+=(-I"$d"); done < <(find pkg/runtime -type d)
++S=(ios/tests/http.c pkg/runtime/modules/libSceHttp/ps4_http.c pkg/runtime/modules/libSceHttp/ps4_http_parse.c pkg/runtime/modules/libSceHttp/ps4_http_transport.c)
++L=(-Wl,-undefined,dynamic_lookup -lz)
++clang "${F[@]}" "${S[@]}" "${L[@]}" -lcurl -o "$W/with-curl" 2> "$W/a.log" & A=$!
++clang "${F[@]}" -fobjc-arc -Iios/compat "${S[@]}" ios/ios_curl.m "${L[@]}" -framework Foundation -framework Security -o "$W/with-ios" 2> "$W/b.log" & B=$!
++wait $A || { grep error "$W/a.log"; exit 1; }; wait $B || { grep error "$W/b.log"; exit 1; }
++: > "$W/port" # never the port of an earlier run
++[ -n "${NO_SERVER:-}" ] && { echo 9 > "$W/port"; P=; } || { python3 ios/tests/http_server.py > "$W/port" & P=$!; trap 'kill $P' EXIT; }
++until [ -s "$W/port" ]; do sleep 0.1; done
++"$W/with-curl" "$(cat "$W/port")" > "$W/curl.txt" 2>&1 & A=$!
++"$W/with-ios" "$(cat "$W/port")" > "$W/ios.txt" 2>&1 & B=$!
++wait $A || echo "curl run failed"; wait $B || echo "ios run failed"
++# Two runs that both failed to connect would look the same.
++for f in curl ios; do N="$(grep -c 'status=200' "$W/$f.txt" || true)"; [ "$N" -ge 8 ] || { echo "FAIL: only $N answers over $f"; exit 1; }; done
++# Known differences, both explained in ios_curl.m: a gzip body arrives decoded without its two headers,
++# and a body without a Content-Type is sent with an empty one (20 more characters in the echo).
++python3 - "$W/curl.txt" > "$W/curl-expected.txt" <<'PY'
++import re, sys
++own = False
++for l in open(sys.argv[1]):
++    if re.match(r'   Content-(Encoding: gzip|Length: 37)$', l): continue
++    if not l.startswith(' '): own = l.startswith('post-no-type:')
++    if own:
++        l = l.replace('"h": {', '"h": {"content-type": "", ')
++        l = re.sub(r'(size=|Content-Length: )(\d+)', lambda m: m[1] + str(int(m[2]) + 20), l)
++    sys.stdout.write(l)
++PY
++diff "$W/curl-expected.txt" "$W/ios.txt" && echo "same: $(grep -c 'rc=' "$W/ios.txt") requests, $N answered with 200"
+diff --git a/ios/tests/http_server.py b/ios/tests/http_server.py
+new file mode 100644
+index 0000000..89eff9a
+--- /dev/null
++++ b/ios/tests/http_server.py
+@@ -0,0 +1,23 @@
++# Local server for http.c: echoes requests, redirects, gzip, errors. Prints its port.
++import gzip, http.server, json, sys, time
++class H(http.server.BaseHTTPRequestHandler):
++    protocol_version = "HTTP/1.1"
++    def log_message(self, *a): pass
++    def reply(self, code, body=b"", headers=()):
++        self.send_response(code)
++        for k, v in headers: self.send_header(k, v)
++        self.send_header("Content-Length", str(len(body))); self.end_headers()
++        if self.command != "HEAD": self.wfile.write(body)
++    def any(self):
++        n = int(self.headers.get("Content-Length", 0)); body = self.rfile.read(n)
++        p = self.path
++        if p == "/gzip": return self.reply(200, gzip.compress(b"hello gzip " * 50), [("Content-Encoding", "gzip"), ("X-Kind", "zip")])
++        if p.startswith("/r/"): return self.reply(int(p[3:6]), b"moved", [("Location", "/echo")])
++        if p == "/loop": return self.reply(302, b"", [("Location", "/loop")])
++        if p == "/404": return self.reply(404, b"nope")
++        if p == "/slow": time.sleep(4); return self.reply(200, b"late")
++        if p == "/close": self.close_connection = True; self.connection.close(); return
++        keep = {k: v for k, v in self.headers.items() if k.lower() in ("x-title", "content-type", "expect", "cookie", "x-empty", "host")}
++        self.reply(200, json.dumps({"m": self.command, "p": p, "b": body.decode(), "h": {k.lower(): v for k, v in sorted(keep.items())}}, sort_keys=True).encode(), [("X-Kind", "echo"), ("Set-Cookie", "a=1")])
++    do_GET = do_POST = do_PUT = do_DELETE = do_HEAD = do_OPTIONS = any
++s = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H); print(s.server_port, flush=True); s.serve_forever()
+diff --git a/ios/tests/ui/Info.plist b/ios/tests/ui/Info.plist
+new file mode 100644
+index 0000000..2918b80
+--- /dev/null
++++ b/ios/tests/ui/Info.plist
+@@ -0,0 +1,17 @@
++<?xml version="1.0" encoding="UTF-8"?>
++<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
++<plist version="1.0"><dict>
++<key>CFBundleIdentifier</key><string>com.portlibrary.uitest</string>
++<key>CFBundleExecutable</key><string>UITest</string>
++<key>CFBundleName</key><string>UITest</string>
++<key>CFBundlePackageType</key><string>APPL</string>
++<key>CFBundleVersion</key><string>1</string>
++<key>CFBundleShortVersionString</key><string>1.0</string>
++<key>MinimumOSVersion</key><string>18.0</string>
++<key>LSRequiresIPhoneOS</key><true/>
++<key>UIDeviceFamily</key><array><integer>1</integer></array>
++<key>CFBundleSupportedPlatforms</key><array><string>iPhoneSimulator</string></array>
++<key>UILaunchScreen</key><dict/>
++<key>UISupportedInterfaceOrientations</key><array><string>UIInterfaceOrientationLandscapeRight</string><string>UIInterfaceOrientationLandscapeLeft</string></array>
++<key>UIApplicationSceneManifest</key><dict><key>UIApplicationSupportsMultipleScenes</key><false/><key>UISceneConfigurations</key><dict><key>UIWindowSceneSessionRoleApplication</key><array><dict><key>UISceneConfigurationName</key><string>Default</string><key>UISceneDelegateClassName</key><string>Scene</string></dict></array></dict></dict>
++</dict></plist>
+diff --git a/ios/tests/ui/compat/MetalFX/MetalFX.h b/ios/tests/ui/compat/MetalFX/MetalFX.h
+new file mode 100644
+index 0000000..ac4ed00
+--- /dev/null
++++ b/ios/tests/ui/compat/MetalFX/MetalFX.h
+@@ -0,0 +1,39 @@
++// Stand-in for the simulator tests: the simulator SDK has no MetalFX. main.m reports it unsupported.
++#pragma once
++#import <Metal/Metal.h>
++typedef NS_ENUM(NSInteger, MTLFXSpatialScalerColorProcessingMode) {
++    MTLFXSpatialScalerColorProcessingModePerceptual, MTLFXSpatialScalerColorProcessingModeLinear, MTLFXSpatialScalerColorProcessingModeHDR };
++@protocol MTLFXSpatialScaler <NSObject>
++@property MTLTextureUsage colorTextureUsage, outputTextureUsage;
++@property NSUInteger inputContentWidth, inputContentHeight;
++@property(retain) id<MTLTexture> colorTexture, outputTexture;
++@property(retain) id<MTLFence> fence;
++- (void)encodeToCommandBuffer:(id<MTLCommandBuffer>)cb;
++@end
++@interface MTLFXSpatialScalerDescriptor : NSObject
++@property MTLPixelFormat colorTextureFormat, outputTextureFormat;
++@property NSUInteger inputWidth, inputHeight, outputWidth, outputHeight;
++@property MTLFXSpatialScalerColorProcessingMode colorProcessingMode;
++- (id<MTLFXSpatialScaler>)newSpatialScalerWithDevice:(id<MTLDevice>)device;
+++ (BOOL)supportsDevice:(id<MTLDevice>)device;
++@end
++
++#pragma clang diagnostic ignored "-Wincompatible-pointer-types"
++// The simulator's Metal has no presentation times either; main.m implements these on NSObject.
++#import <QuartzCore/CAMetalLayer.h>
++@protocol SimMetalDrawable;
++@protocol SimDrawable <MTLDrawable>
++@property(readonly) CFTimeInterval presentedTime;
++- (void)addPresentedHandler:(void (^)(id<SimDrawable>))block;
++@end
++@protocol SimMetalDrawable <CAMetalDrawable, SimDrawable>
++@end
++@protocol SimCommandBuffer <MTLCommandBuffer>
++- (void)addCompletedHandler:(void (^)(id<SimCommandBuffer>))block;
++- (void)presentDrawable:(id<MTLDrawable>)drawable afterMinimumDuration:(CFTimeInterval)duration;
++@end
++#ifdef SIM_METAL_NAMES
++#define MTLDrawable SimDrawable
++#define CAMetalDrawable SimMetalDrawable
++#define MTLCommandBuffer SimCommandBuffer
++#endif
+diff --git a/ios/tests/ui/main.m b/ios/tests/ui/main.m
+new file mode 100644
+index 0000000..bcdcc31
+--- /dev/null
++++ b/ios/tests/ui/main.m
+@@ -0,0 +1,313 @@
++// Shows a moving picture through the engine's Metal screen and opens every system dialog over it:
++// takes a picture of each, presses a button and checks what reaches the engine. Results in
++// Documents/result.txt, pictures in Documents/*.png. TEST_STAY=1 leaves the message dialog open.
++#import <UIKit/UIKit.h>
++#import <MetalFX/MetalFX.h>
++#include "ios_screen.h"
++#include "ps4_common_dialog.h"
++#include "ps4_error_dialog.h"
++#include "ps4_game_custom_data_dialog.h"
++#include "ps4_ime.h"
++#include "ps4_ime_ui.h"
++#include "ps4_ime_dialog.h"
++#include "ps4_ime_dialog_ui.h"
++#include "ps4_invitation_dialog.h"
++#include "ps4_metal_screen.h"
++#include "ps4_msg_dialog.h"
++#include "ps4_np_commerce.h"
++#include "ps4_np_profile_dialog.h"
++#include "ps4_savedata.h"
++#include "ps4_savedata_dialog.h"
++
++@implementation MTLFXSpatialScalerDescriptor
+++ (BOOL)supportsDevice:(id<MTLDevice>)device { return NO; }
++- (id<MTLFXSpatialScaler>)newSpatialScalerWithDevice:(id<MTLDevice>)device { return nil; }
++@end
++
++@implementation NSObject (SimMetal)
++- (CFTimeInterval)presentedTime { return CACurrentMediaTime(); }
++- (void)addPresentedHandler:(void (^)(id))block {
++    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 60), dispatch_get_global_queue(0, 0), ^{ block(self); });
++}
++- (void)presentDrawable:(id<MTLDrawable>)drawable afterMinimumDuration:(CFTimeInterval)duration {
++    [(id<MTLCommandBuffer>)self presentDrawable:drawable];
++}
++@end
++
++// The library halves of the dialogs are left out of this app: what they would get is recorded.
++static NSString *g_got = @"";
++#define GOT(...) g_got = [NSString stringWithFormat:__VA_ARGS__]
++void ps4_msg_dialog_finish(uint32_t s, uint32_t b, int32_t r) { GOT(@"msg %u %u %d", s, b, r); }
++void ps4_error_dialog_finish(uint32_t s) { GOT(@"error %u", s); }
++void ps4_invitation_dialog_send(uint32_t s) { GOT(@"invite-send %u", s); }
++void ps4_invitation_dialog_finish(uint32_t s, int32_t r) { GOT(@"invite %u %d", s, r); }
++void ps4_np_profile_dialog_finish(uint32_t s, int32_t r) { GOT(@"profile %u %d", s, r); }
++void ps4_np_commerce_finish(uint32_t s, int32_t r) { GOT(@"store %u %d", s, r); }
++void ps4_gcdd_finish(uint32_t s, int32_t r) { GOT(@"data %u %d", s, r); }
++static NSString *utf16(const uint16_t *t, uint32_t n) { return [NSString stringWithCharacters:t length:n]; }
++static NSString *g_edit = @"";
++void ps4_ime_text_edited(uint32_t s, const uint16_t *t, uint32_t n, uint32_t c) { g_edit = [NSString stringWithFormat:@"%u '%@' %u", s, utf16(t, n), c]; }
++void ps4_ime_caret_moved(uint32_t s, uint32_t c) {}
++void ps4_ime_enter_pressed(uint32_t s) { GOT(@"ime-enter %u %@", s, g_edit); }
++void ps4_ime_close_pressed(uint32_t s) { GOT(@"ime-close %u", s); }
++void ps4_ime_dialog_text_edited(uint32_t s, const uint16_t *t, uint32_t n, uint32_t c) { ps4_ime_text_edited(s, t, n, c); }
++void ps4_ime_dialog_finish(uint32_t s, bool ok) { GOT(@"imed %u %d %@", s, ok, g_edit); }
++bool ps4_savedata_read_dir_info(int32_t user, const char *dir, Ps4SaveDataParam *p, uint64_t *bytes) {
++    memset(p, 0, sizeof *p);
++    snprintf(p->title, sizeof p->title, "The Last of Us Remastered");
++    snprintf(p->subTitle, sizeof p->subTitle, "Slot %s", dir);
++    snprintf(p->detail, sizeof p->detail, "Hometown\n2%% complete");
++    p->mtime = 1767000000;
++    *bytes = 12u << 20;
++    return true;
++}
++
++static UIView *g_host;
++static NSMutableString *g_log;
++static int g_failed;
++static NSString *docs(NSString *n) { return [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES)[0] stringByAppendingPathComponent:n]; }
++static void check(NSString *name, BOOL ok, NSString *info) {
++    if (!ok) g_failed++;
++    [g_log appendFormat:@"%@ %@: %@\n", ok ? @"ok  " : @"FAIL", name, info];
++}
++static id find(UIView *v, BOOL (^want)(UIView *)) {
++    if (want(v)) return v;
++    for (UIView *s in v.subviews) { id f = find(s, want); if (f) return f; }
++    return nil;
++}
++static UIButton *button(NSString *title) {
++    return find(g_host, ^BOOL(UIView *v) { return [v isKindOfClass:UIButton.class] && [((UIButton *)v).configuration.title isEqualToString:title]; });
++}
++static void on_main(void (^b)(void)) { dispatch_sync(dispatch_get_main_queue(), b); }
++static void picture(NSString *name) {
++    on_main(^{
++        UIWindow *w = g_host.window;
++        UIGraphicsImageRenderer *r = [[UIGraphicsImageRenderer alloc] initWithBounds:w.bounds];
++        NSData *png = [r PNGDataWithActions:^(UIGraphicsImageRendererContext *c) { [w drawViewHierarchyInRect:w.bounds afterScreenUpdates:NO]; }];
++        [png writeToFile:docs([name stringByAppendingString:@".png"]) atomically:YES];
++        // the whole card and its buttons must be on the screen
++        find(g_host, ^BOOL(UIView *v) {
++            // every button can be touched in its middle, and no text is cut
++            const CGPoint c = [v convertPoint:CGPointMake(CGRectGetMidX(v.bounds), CGRectGetMidY(v.bounds)) toView:w];
++            if ([v isKindOfClass:UIButton.class] && ((UIButton *)v).enabled && ![[w hitTest:c withEvent:nil] isDescendantOfView:v])
++                check(name, NO, [NSString stringWithFormat:@"button '%@' is hidden", ((UIButton *)v).configuration.title]);
++            if ([v isKindOfClass:UILabel.class] && ![v.superview isKindOfClass:UIButton.class] &&
++                [v sizeThatFits:CGSizeMake(v.bounds.size.width, CGFLOAT_MAX)].height > v.bounds.size.height + 1)
++                check(name, NO, [NSString stringWithFormat:@"text cut: %.40s", ((UILabel *)v).text.UTF8String]);
++            return NO;
++        });
++    });
++}
++static void press(NSString *name, NSString *title, NSString *expect) {
++    usleep(350000);
++    picture(name);
++    g_got = @"";
++    __block BOOL there = NO;
++    on_main(^{ UIButton *b = button(title); there = b && b.enabled; [b sendActionsForControlEvents:UIControlEventPrimaryActionTriggered]; });
++    usleep(80000);
++    check(name, there && [g_got isEqualToString:expect], [NSString stringWithFormat:@"'%@' -> %@ (want %@)", title, g_got, expect]);
++    __block BOOL gone = NO;
++    on_main(^{ gone = button(title) == nil; });
++    if (![name hasPrefix:@"ime"]) check(name, gone, @"card closed"); // the text cards are closed by the engine
++}
++
++static uint8_t g_mem[4096];
++static uint64_t put(size_t at, const void *p, size_t n) { memcpy(g_mem + at, p, n); return at; }
++static OrbisSaveDataDialogResult save_open(int mode, void (^fill)(OrbisSaveDataDialogParam *), NSString *name, NSString *title) {
++    static GuestContext ctx;
++    ctx.mem_base = g_mem;
++    ctx.mem_size = sizeof g_mem;
++    OrbisSaveDataDialogParam *p = (OrbisSaveDataDialogParam *)(g_mem + 16);
++    memset(g_mem, 0, sizeof g_mem);
++    p->baseParam.size = sizeof p->baseParam;
++    p->size = sizeof *p;
++    p->mode = mode;
++    p->dispType = ORBIS_SAVE_DATA_DIALOG_TYPE_LOAD;
++    fill(p);
++    ctx.rdi = 16;
++    shim_sceSaveDataDialogOpen(&ctx);
++    sceSaveDataDialogUpdateStatus();
++    usleep(400000);
++    picture(name);
++    if (title) on_main(^{ [button(title) sendActionsForControlEvents:UIControlEventPrimaryActionTriggered]; });
++    usleep(80000);
++    OrbisSaveDataDialogResult r;
++    memset(&r, 0, sizeof r);
++    if (title) check(name, sceSaveDataDialogGetResult(&r) == 0, [NSString stringWithFormat:@"result=%d button=%d", r.result, r.buttonId]);
++    return r;
++}
++
++// Frames go the way the game's do: into a present slot, then to the presenter thread.
++static void present_loop(void) {
++    [NSThread detachNewThreadWithBlock:^{
++        const int w = 1920, h = 1080;
++        id<MTLDevice> device = (__bridge id<MTLDevice>)ps4_metal_screen_get_device();
++        id<MTLCommandQueue> queue = [device newCommandQueue];
++        id<MTLBuffer> frame[4];
++        for (int f = 0; f < 4; f++) {
++            frame[f] = [device newBufferWithLength:(NSUInteger)w * h * 4 options:MTLResourceStorageModeShared];
++            uint32_t *px = frame[f].contents;
++            for (int y = 0; y < h; y++)
++                for (int x = 0; x < w; x++) px[y * w + x] = 0xff000000u | (uint32_t)(((x + f * 60) / 120 + y / 120) & 1 ? 0x24506e : 0x173042);
++        }
++        for (int f = 0;; f++) {
++            @autoreleasepool {
++                void *slot = ps4_metal_screen_try_acquire_frame(w, h);
++                if (!slot) { usleep(500); f--; continue; }
++                id<MTLCommandBuffer> cb = [queue commandBuffer];
++                id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
++                [blit copyFromBuffer:frame[f / 20 % 4] sourceOffset:0 sourceBytesPerRow:w * 4 sourceBytesPerImage:(NSUInteger)w * h * 4
++                          sourceSize:MTLSizeMake(w, h, 1) toTexture:(__bridge id<MTLTexture>)slot destinationSlice:0
++                    destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
++                [blit endEncoding];
++                ps4_metal_screen_encode_present((__bridge void *)cb, slot);
++                [cb commit];
++            }
++        }
++    }];
++}
++
++static void run_all(void) {
++    check(@"screen", ps4_metal_screen_init(1920, 1080, "test") == 0, @"init");
++    present_loop();
++    usleep(1500000);
++    const uint64_t n0 = ps4_metal_screen_presented_count();
++    sleep(2);
++    const uint64_t shown = ps4_metal_screen_presented_count() - n0;
++    check(@"screen", shown > 20, [NSString stringWithFormat:@"%llu frames in 2 s", shown]);
++    __block BOOL below = NO;
++    on_main(^{ below = g_host.subviews.firstObject == (__bridge UIView *)ps4_metal_screen_get_window(); });
++    check(@"screen", below, @"the picture is under the controls");
++    picture(@"01-screen");
++
++    MsgDialogView m = {.serial = 1, .mode = MSG_DIALOG_MODE_USER_MSG, .type = MSG_DIALOG_BUTTON_TYPE_YESNO, .msg = "Do you want to start a new game?"};
++    ps4_msg_dialog_ui_show(&m);
++    if (getenv("TEST_STAY") && *getenv("TEST_STAY")) return;
++    press(@"02-msg-yes", @"Yes", @"msg 1 1 0");
++    m.serial = 2; ps4_msg_dialog_ui_show(&m);
++    press(@"02-msg-no", @"No", @"msg 2 2 0");
++    m = (MsgDialogView){.serial = 3, .mode = MSG_DIALOG_MODE_USER_MSG, .type = MSG_DIALOG_BUTTON_TYPE_OK_CANCEL_FOCUS_CANCEL, .msg = "Overwrite?"};
++    ps4_msg_dialog_ui_show(&m);
++    press(@"02-msg-cancel", @"Cancel", @"msg 3 0 1");
++    NSMutableString *lng = [NSMutableString string];
++    for (int i = 0; i < 60; i++) [lng appendString:@"A long message from the game that does not fit. "];
++    m = (MsgDialogView){.serial = 4, .mode = MSG_DIALOG_MODE_USER_MSG, .type = MSG_DIALOG_BUTTON_TYPE_2BUTTONS, .msg = lng.UTF8String, .button1 = "Keep", .button2 = "Drop"};
++    ps4_msg_dialog_ui_show(&m);
++    press(@"02-msg-long", @"Keep", @"msg 4 1 0");
++    m = (MsgDialogView){.serial = 5, .mode = MSG_DIALOG_MODE_PROGRESS_BAR, .type = MSG_DIALOG_PROGRESSBAR_TYPE_PERCENTAGE_CANCEL, .msg = "Installing..."};
++    ps4_msg_dialog_ui_show(&m);
++    ps4_msg_dialog_ui_progress(5, "Installing data", 60);
++    usleep(400000);
++    __block float value = 0;
++    on_main(^{ value = ((UIProgressView *)find(g_host, ^BOOL(UIView *v) { return [v isKindOfClass:UIProgressView.class]; })).progress; });
++    check(@"03-progress", fabsf(value - 0.6f) < 0.01f, [NSString stringWithFormat:@"bar at %.2f", value]);
++    press(@"03-progress", @"Cancel", @"msg 5 0 1");
++    ps4_msg_dialog_ui_show(&m);
++    ps4_msg_dialog_ui_dismiss();
++    usleep(200000);
++    on_main(^{ check(@"03-dismiss", button(@"Cancel") == nil, @"closed by the game"); });
++
++    ps4_error_dialog_ui_show(6, "An error has occurred.\n(CE-34878-0)");
++    press(@"04-error", @"OK", @"error 6");
++    InvitationDialogView inv = {.serial = 7, .mode = INVITATION_DIALOG_MODE_SEND, .sessionId = "abc-1", .message = "Join me"};
++    ps4_invitation_dialog_ui_show(&inv);
++    press(@"05-invite", @"Send", @"invite-send 7");
++    inv.mode = INVITATION_DIALOG_MODE_SEND + 1; inv.serial = 8;
++    ps4_invitation_dialog_ui_show(&inv);
++    press(@"05-invite-list", @"Cancel", @"invite 8 1");
++    NpProfileDialogView prof = {.serial = 9, .mode = NP_PROFILE_DIALOG_MODE_FRIEND_REQUEST, .target = "Player_One"};
++    ps4_np_profile_dialog_ui_show(&prof);
++    press(@"06-profile", @"Close", @"profile 9 1");
++    static NpCommerceView store = {.serial = 10, .mode = NP_COMMERCE_MODE_CHECKOUT, .userId = 1, .userName = "Player", .targetCount = 1};
++    strcpy(store.targets[0], "1:LEFTBEHIND-0001");
++    ps4_np_commerce_ui_show(&store);
++    ps4_np_commerce_ui_icon(true, NP_COMMERCE_ICON_POS_RIGHT, NP_COMMERCE_ICON_LAYOUT_FIXED_90);
++    press(@"07-store", @"Simulate purchase", [NSString stringWithFormat:@"store 10 %d", NP_COMMERCE_RESULT_PURCHASED]);
++    picture(@"07-store-icon");
++    ps4_np_commerce_ui_icon(false, 0, 0);
++    static GcddView data = {.serial = 11, .data_name = "Photo mode", .data_detail = "A picture", .message = "Look", .data_size = 1024, .recipient_count = 1};
++    data.mode = GCDD_MODE_RECV + 1; // any sending mode
++    strcpy(data.recipients[0], "Friend");
++    ps4_gcdd_ui_show(&data);
++    press(@"08-data", @"Cancel", @"data 11 1");
++
++    const uint16_t hi[] = {'H', 'i'};
++    ImeView ime = {.serial = 12, .enter_label = 2, .max_text_length = 5, .text = hi, .text_len = 2, .caret = 2};
++    ps4_ime_ui_show(&ime);
++    usleep(900000);
++    on_main(^{ UITextField *t = find(g_host, ^BOOL(UIView *v) { return [v isKindOfClass:UITextField.class]; }); [t insertText:@" Ellie"]; });
++    press(@"ime-09", @"Search", @"ime-enter 12 12 'Hi El' 5");
++    ps4_ime_ui_dismiss();
++    ImeDialogView id = {.serial = 13, .option = ORBIS_IME_OPTION_MULTILINE, .max_text_length = 100, .text = hi, .text_len = 2, .caret = 0};
++    ps4_ime_dialog_ui_show(&id);
++    usleep(900000);
++    on_main(^{ UITextView *t = find(g_host, ^BOOL(UIView *v) { return [v isKindOfClass:UITextView.class]; }); [t insertText:@"A"]; });
++    press(@"ime-10-multiline", @"OK", @"imed 13 1 13 'AHi' 1");
++    ps4_ime_dialog_ui_dismiss();
++    usleep(500000);
++
++    sceCommonDialogInitialize();
++    sceSaveDataDialogInitialize();
++    __block NSString *want = nil;
++    OrbisSaveDataDialogResult r = save_open(ORBIS_SAVE_DATA_DIALOG_MODE_LIST, ^(OrbisSaveDataDialogParam *p) {
++        char names[2][32] = {"SAVE01", "SAVE02"};
++        put(1024, names, sizeof names);
++        *(uint64_t *)(g_mem + 512 + 16) = 1024; // SddItems.dirName, dirNameNum
++        *(uint32_t *)(g_mem + 512 + 24) = 2;
++        *(uint32_t *)(g_mem + 512 + 40) = 1; // focusPos: the last one
++        p->items = (void *)512;
++    }, @"11-save-list", @"Load");
++    check(@"11-save-list", r.result == 0, @"chosen");
++    r = save_open(ORBIS_SAVE_DATA_DIALOG_MODE_USER_MSG, ^(OrbisSaveDataDialogParam *p) {
++        put(1024, "Delete this save?", 18);
++        *(uint32_t *)(g_mem + 512) = 1; // YESNO
++        *(uint64_t *)(g_mem + 512 + 8) = 1024;
++        p->userMsgParam = (void *)512;
++    }, @"12-save-no", @"No");
++    check(@"12-save-no", r.buttonId == 2 && r.result == 0, @"No reported");
++    save_open(ORBIS_SAVE_DATA_DIALOG_MODE_PROGRESS_BAR, ^(OrbisSaveDataDialogParam *p) {
++        put(1024, "Saving your game...", 20);
++        *(uint64_t *)(g_mem + 512 + 8) = 1024;
++        p->progressBarParam = (void *)512;
++    }, @"13-save-bar", nil);
++    sceSaveDataDialogProgressBarSetValue(0, 80);
++    usleep(400000);
++    on_main(^{ value = ((UIProgressView *)find(g_host, ^BOOL(UIView *v) { return [v isKindOfClass:UIProgressView.class]; })).progress; });
++    check(@"13-save-bar", fabsf(value - 0.8f) < 0.01f, [NSString stringWithFormat:@"bar at %.2f", value]);
++    sceSaveDataDialogClose(NULL);
++    usleep(200000);
++    on_main(^{ check(@"13-save-bar", find(g_host, ^BOOL(UIView *v) { return [v isKindOfClass:UIProgressView.class]; }) == nil, @"closed by the game"); });
++    (void)want;
++    [g_log appendFormat:@"done, %d failed\n", g_failed];
++    [g_log writeToFile:docs(@"result.txt") atomically:YES encoding:NSUTF8StringEncoding error:nil];
++}
++
++@interface Root : UIViewController
++@end
++@implementation Root
++- (UIInterfaceOrientationMask)supportedInterfaceOrientations { return UIInterfaceOrientationMaskLandscape; }
++- (void)viewDidAppear:(BOOL)animated {
++    [super viewDidAppear:animated];
++    g_host = self.view;
++    ios_screen_set_host(self.view);
++    [NSThread detachNewThreadWithBlock:^{ run_all(); }];
++}
++@end
++@interface Scene : UIResponder <UIWindowSceneDelegate>
++@property(nonatomic) UIWindow *window;
++@end
++@implementation Scene
++- (void)scene:(UIScene *)scene willConnectToSession:(UISceneSession *)s options:(UISceneConnectionOptions *)o {
++    self.window = [[UIWindow alloc] initWithWindowScene:(UIWindowScene *)scene];
++    self.window.rootViewController = [Root new];
++    [self.window makeKeyAndVisible];
++}
++@end
++@interface App : UIResponder <UIApplicationDelegate>
++@end
++@implementation App
++@end
++int main(int argc, char **argv) {
++    g_log = [NSMutableString string];
++    @autoreleasepool { return UIApplicationMain(argc, argv, nil, @"App"); }
++}
+diff --git a/ios/tests/ui/run.sh b/ios/tests/ui/run.sh
+new file mode 100755
+index 0000000..d30cdb1
+--- /dev/null
++++ b/ios/tests/ui/run.sh
+@@ -0,0 +1,29 @@
++#!/bin/bash
++# Builds and runs the dialog and screen test in a booted simulator. $1: simulator id, $2: result folder
++set -euo pipefail
++cd "$(dirname "$0")/../../.."; SIM="$1"; R="$2"; B="$PWD/../../build-ios"; O="$B/runtime-sim"; W="$B/ui-test"; A="$B/ui-test/UITest.app"; mkdir -p "$A" "$R"; R="$(cd "$R" && pwd -P)"
++PLATFORM=sim OUT="$O" EXTRA=ios/tests/ui/compat ./ios/build-runtime.sh > "$W/build.txt"
++# These two need Metal 4, which the simulator SDK lacks; the test does not draw with them.
++grep -vE '^FAIL .*(ps4_gnm_backend_metal4|ps4_gnm_draw)\.mm' "$W/build.txt" | tail -3; grep -q '^FAIL.*screen' "$W/build.txt" && exit 1
++SDK="$(xcrun --sdk iphonesimulator --show-sdk-path)"; T=(-target arm64-apple-ios18.0-simulator -isysroot "$SDK")
++I=(-Iios -Iios/tests/ui/compat); while IFS= read -r d; do I+=(-I"$d"); done < <(find pkg/runtime -type d)
++xcrun clang "${T[@]}" -fobjc-arc -g "${I[@]}" -Wno-deprecated-declarations -DRECOMP_ARM64_ASM=1 -c ios/tests/ui/main.m -o "$W/main.o" & P1=$!
++xcrun clang++ "${T[@]}" -std=c++17 -c ../../app/touch_input.cpp -o "$W/touch.o" & P2=$!
++wait $P1; wait $P2
++SKIP='ps4_(msg_dialog|error_dialog|invitation_dialog|np_profile_dialog|np_commerce|game_custom_data_dialog|ime|ime_dialog|savedata)\.c\.o$'
++OBJ=(); for f in "$O"/*.o; do [[ "$f" =~ $SKIP ]] || OBJ+=("$f"); done
++FW=(); for f in Foundation UIKit Metal QuartzCore GameController CoreHaptics AudioToolbox AVFoundation AVFAudio ImageIO VideoToolbox CoreMedia CoreVideo CoreGraphics CoreText CoreFoundation Security; do FW+=(-framework $f); done
++L=("${T[@]}" "$W/main.o" "$W/touch.o" "${OBJ[@]}" -lz -lc++ -dead_strip "${FW[@]}")
++# What is not in this app (the game, the shader recompiler, FFmpeg, FreeType) gets a stub that stops it.
++xcrun clang "${L[@]}" -Wl,-undefined,dynamic_lookup -o "$W/probe" 2> "$W/probe.log" || { grep -v warning "$W/probe.log" | head; exit 1; }
++{ echo '#include <stdio.h>'; echo '#include <stdlib.h>'; xcrun nm -m "$W/probe" | grep 'dynamically looked up' | sed -E 's/.*external ([^ ]+) \(.*/\1/' | sort -u \
++  | awk '{printf "void s%d(void) __asm__(\"%s\"); void s%d(void) { fprintf(stderr, \"stub %s\\n\"); abort(); }\n", NR, $1, NR, $1}'; } > "$W/stubs.c"
++xcrun clang "${L[@]}" "$W/stubs.c" -o "$A/UITest" 2> "$W/link.log" || { grep -v warning "$W/link.log" | head; exit 1; }
++cp ios/tests/ui/Info.plist "$A/Info.plist"; codesign -s - -f "$A" 2>/dev/null
++xcrun simctl install "$SIM" "$A"
++D="$(xcrun simctl get_app_container "$SIM" com.portlibrary.uitest data)/Documents"; [ -f "$D/result.txt" ] && mv "$D/result.txt" "$D/previous.txt"
++SIMCTL_CHILD_MTL_HUD_ENABLED="${HUD:-1}" SIMCTL_CHILD_TEST_STAY="${TEST_STAY:-}" xcrun simctl launch --terminate-running-process --stderr="$W/stderr.txt" --stdout="$W/stdout.txt" "$SIM" com.portlibrary.uitest | tee "$W/pid"
++PID="$(sed 's/.*: //' "$W/pid")"; [ -n "${TEST_STAY:-}" ] && exit 0
++for i in $(seq 1 80); do [ -f "$D/result.txt" ] && break; kill -0 "$PID" 2>/dev/null || { echo "the app stopped"; break; }; sleep 0.5; done
++cat "$D/result.txt" 2>/dev/null || { echo "no result"; tail -15 "$W/stderr.txt"; exit 1; }
++cp "$D"/*.png "$R/"
+diff --git a/pkg/runtime/kernel/threading/ps4_stall_profile.c b/pkg/runtime/kernel/threading/ps4_stall_profile.c
+index 979c700..a5f426e 100644
+--- a/pkg/runtime/kernel/threading/ps4_stall_profile.c
++++ b/pkg/runtime/kernel/threading/ps4_stall_profile.c
+@@ -3,7 +3,10 @@
+ #include <stdlib.h>
+ #include <string.h>
+ #ifdef __APPLE__
++#include <TargetConditionals.h>
++#if TARGET_OS_OSX
+ #include <libproc.h>
++#endif
+ #include <mach/mach.h>
+ #include <mach/mach_time.h>
+ #include <sys/resource.h>
+@@ -125,6 +128,7 @@ static uint64_t process_cpu_us(void) {
+          (uint64_t)(r.ru_utime.tv_usec + r.ru_stime.tv_usec);
+ }
+ 
++#if TARGET_OS_OSX
+ static int list_pids(int *pids) {
+   const int n = proc_listallpids(pids, STALL_PROFILE_MAX_PIDS * (int)sizeof(int));
+   return n > STALL_PROFILE_MAX_PIDS ? STALL_PROFILE_MAX_PIDS : (n > 0 ? n : 0);
+@@ -182,6 +186,19 @@ void stall_profile_cpu_end(StallProfile *p) {
+   set_process_cpu(p, (double)(process_cpu_us() - p->proc_cpu0_us) / 1000.0, others, name, top);
+ }
+ #else
++// An iOS app cannot read the CPU time of other processes: only this process is reported.
++void stall_profile_cpu_begin(StallProfile *p) {
++  if (!p) return;
++  p->proc_cpu0_us = process_cpu_us();
++  p->npids0 = 0;
++}
++
++void stall_profile_cpu_end(StallProfile *p) {
++  if (!p) return;
++  set_process_cpu(p, (double)(process_cpu_us() - p->proc_cpu0_us) / 1000.0, 0, "", 0);
++}
++#endif
++#else
+ uint64_t stall_profile_thread_cpu_us(pthread_t th) {
+   (void)th;
+   return 0;
+diff --git a/pkg/runtime/modules/libSceAudioOut/ps4_audioout.c b/pkg/runtime/modules/libSceAudioOut/ps4_audioout.c
+index 01a718e..5913e4b 100644
+--- a/pkg/runtime/modules/libSceAudioOut/ps4_audioout.c
++++ b/pkg/runtime/modules/libSceAudioOut/ps4_audioout.c
+@@ -64,6 +64,11 @@
+ 
+ #ifdef __APPLE__
+ #include <AudioToolbox/AudioToolbox.h>
++#include <TargetConditionals.h>
++#if !TARGET_OS_OSX
++#include "ios_audio.h"
++#define kAudioUnitSubType_DefaultOutput kAudioUnitSubType_RemoteIO
++#endif
+ #include <mach/mach_time.h>
+ #endif
+ 
+@@ -861,6 +866,9 @@ static void audio_host_start(AudioLogBuf *b) {
+   memset(&desc, 0, sizeof(desc));
+   desc.componentType = kAudioUnitType_Output;
+   desc.componentSubType = kAudioUnitSubType_DefaultOutput;
++#if !TARGET_OS_OSX
++  ios_audio_session_start(AUDIO_RATE);
++#endif
+   desc.componentManufacturer = kAudioUnitManufacturer_Apple;
+   AudioComponent comp = AudioComponentFindNext(NULL, &desc);
+   if (!comp) {
+@@ -896,6 +904,12 @@ static void audio_host_start(AudioLogBuf *b) {
+   if (st != noErr) {
+     logbuf_add(b, "[AudioOut] set render callback failed: %d\n", (int)st);
+   }
++#if !TARGET_OS_OSX
++  // A render callback may ask for up to 4096 frames while the screen is locked.
++  UInt32 max_frames = 4096;
++  AudioUnitSetProperty(g_unit, kAudioUnitProperty_MaximumFramesPerSlice, kAudioUnitScope_Global, 0,
++                       &max_frames, sizeof(max_frames));
++#endif
+   st = AudioUnitInitialize(g_unit);
+   if (st != noErr) {
+     logbuf_add(b, "[AudioOut] AudioUnitInitialize failed: %d\n", (int)st);
+@@ -903,24 +917,33 @@ static void audio_host_start(AudioLogBuf *b) {
+     g_unit = NULL;
+     return;
+   }
+-  // AudioOutputUnitStart does not invoke the render callback synchronously, so
+-  // it is safe to call with g_audio_lock held.
++  // On PlayCover, CoreAudio can wait for its first render while starting.
++  // g_open_lock still serializes all opens. Let the render thread take the
++  // mixer lock before the first port is published, including during cleanup.
++  pthread_mutex_unlock(&g_audio_lock);
+   st = AudioOutputUnitStart(g_unit);
+   if (st != noErr) {
+     logbuf_add(b, "[AudioOut] AudioOutputUnitStart failed: %d\n", (int)st);
+     AudioUnitUninitialize(g_unit);
+     AudioComponentInstanceDispose(g_unit);
++    pthread_mutex_lock(&g_audio_lock);
+     g_unit = NULL;
+     return;
+   }
++  pthread_mutex_lock(&g_audio_lock);
+   g_host_running = true;
+   g_last_render_us = get_time_micros();
+   // The device's period: what each render callback takes from the rings at most.
+   UInt32 period = 0, size = sizeof(period);
++#if TARGET_OS_OSX
+   if (AudioUnitGetProperty(g_unit, kAudioDevicePropertyBufferFrameSize, kAudioUnitScope_Global, 0,
+                            &period, &size) != noErr) {
+     period = 0;
+   }
++#else
++  (void)size;
++  period = ios_audio_period_frames(AUDIO_RATE);
++#endif
+   logbuf_add(b, "[AudioOut] host output started (default device, float32 stereo 48 kHz, %u-frame "
+                 "device period)\n",
+              (unsigned)period);
+diff --git a/pkg/runtime/modules/libSceCamera/ps4_camera_capture.m b/pkg/runtime/modules/libSceCamera/ps4_camera_capture.m
+index d4d7684..73f3c6b 100644
+--- a/pkg/runtime/modules/libSceCamera/ps4_camera_capture.m
++++ b/pkg/runtime/modules/libSceCamera/ps4_camera_capture.m
+@@ -62,6 +62,7 @@ static dispatch_queue_t g_queue;
+ // The video capture devices in a stable order (built-in first, then external).
+ static NSArray<AVCaptureDevice *> *capture_devices(void) {
+     NSMutableArray<AVCaptureDeviceType> *types = [NSMutableArray arrayWithObject:AVCaptureDeviceTypeBuiltInWideAngleCamera];
++#if TARGET_OS_OSX
+     if (@available(macOS 14.0, *)) {
+         [types addObject:AVCaptureDeviceTypeExternal];
+     } else {
+@@ -70,6 +71,9 @@ static NSArray<AVCaptureDevice *> *capture_devices(void) {
+         [types addObject:AVCaptureDeviceTypeExternalUnknown];
+ #pragma clang diagnostic pop
+     }
++#else
++    [types addObject:AVCaptureDeviceTypeExternal];
++#endif
+     AVCaptureDeviceDiscoverySession *ds =
+         [AVCaptureDeviceDiscoverySession discoverySessionWithDeviceTypes:types
+                                                                mediaType:AVMediaTypeVideo
+diff --git a/pkg/runtime/modules/libSceErrorDialog/ps4_error_dialog_ui.m b/pkg/runtime/modules/libSceErrorDialog/ps4_error_dialog_ui.m
+index cbcc9c3..51a8deb 100644
+--- a/pkg/runtime/modules/libSceErrorDialog/ps4_error_dialog_ui.m
++++ b/pkg/runtime/modules/libSceErrorDialog/ps4_error_dialog_ui.m
+@@ -4,10 +4,16 @@
+ // ImGui dialog (centered message, one OK button). The game keeps running and polls
+ // sceErrorDialogUpdateStatus while it is up.
+ 
++#include <TargetConditionals.h>
++#if TARGET_OS_OSX
+ #import <Cocoa/Cocoa.h>
++#else
++#import "ios_ui.h"
++#endif
+ #include "ps4_error_dialog.h"
+ #include <stdlib.h>
+ 
++#if TARGET_OS_OSX
+ @interface ErrorDialogPanelController : NSObject <NSWindowDelegate>
+ @property(nonatomic) NSPanel *panel;
+ @property(nonatomic) uint32_t serial;
+@@ -99,3 +105,33 @@ void ps4_error_dialog_ui_dismiss(void) {
+         [c.panel orderOut:nil];
+     });
+ }
++
++#else // iOS
++
++static IosCard *g_card;
++
++bool ps4_error_dialog_ui_show(uint32_t serial, const char *message) {
++    if (!ios_ui_available()) return false;
++    NSString *text = [NSString stringWithUTF8String:message] ?: @"";
++    dispatch_async(dispatch_get_main_queue(), ^{
++        [g_card close]; // a card the game left open
++        g_card = [[IosCard alloc] initWithTitle:@"Error"];
++        [g_card addText:text];
++        [g_card addButton:@"OK" primary:YES enabled:YES action:^{
++            [g_card close];
++            g_card = nil;
++            ps4_error_dialog_finish(serial);
++        }];
++        [g_card show];
++    });
++    return true;
++}
++
++void ps4_error_dialog_ui_dismiss(void) {
++    dispatch_async(dispatch_get_main_queue(), ^{
++        [g_card close];
++        g_card = nil;
++    });
++}
++
++#endif
+diff --git a/pkg/runtime/modules/libSceGameCustomDataDialog/ps4_game_custom_data_dialog_ui.m b/pkg/runtime/modules/libSceGameCustomDataDialog/ps4_game_custom_data_dialog_ui.m
+index 2b450fd..1854390 100644
+--- a/pkg/runtime/modules/libSceGameCustomDataDialog/ps4_game_custom_data_dialog_ui.m
++++ b/pkg/runtime/modules/libSceGameCustomDataDialog/ps4_game_custom_data_dialog_ui.m
+@@ -5,7 +5,12 @@
+ // sceGameCustomDataDialogUpdateStatus while it is up. Without an online service the player can
+ // read the request and edit the message, but sending or listing data reports the missing service.
+ 
++#include <TargetConditionals.h>
++#if TARGET_OS_OSX
+ #import <Cocoa/Cocoa.h>
++#else
++#import "ios_ui.h"
++#endif
+ #include "ps4_game_custom_data_dialog.h"
+ #include <stdlib.h>
+ 
+@@ -42,6 +47,41 @@ static NSString *str(const char *s) {
+ @implementation GcddContent
+ @end
+ 
++static GcddContent *content_of(const GcddView *v) {
++    GcddContent *c = [GcddContent new];
++    c.serial = v->serial;
++    c.mode = v->mode;
++    if (v->mode == GCDD_MODE_RECV) return c;
++    c.name = str(v->data_name);
++    c.detail = str(v->data_detail);
++    c.message = str(v->message);
++    if (v->thumbnail) c.thumbnail = [NSData dataWithBytes:v->thumbnail length:v->thumbnail_size];
++
++    NSMutableArray<NSString *> *info = [NSMutableArray array];
++    if (v->mode == GCDD_MODE_SEND_URL) {
++        [info addObject:[NSString stringWithFormat:@"Link: %@%@", str(v->data_url), v->with_item_id ? @" (+ item ID)" : @""]];
++    } else {
++        [info addObject:[NSString stringWithFormat:@"Attached game data: %u bytes", v->data_size]];
++    }
++    [info addObject:[@"Expires: " stringByAppendingString:describe_expiry(v->expire_minutes)]];
++    NSMutableArray<NSString *> *platforms = [NSMutableArray array];
++    for (uint32_t i = 0; i < v->platform_count; i++) [platforms addObject:str(v->platforms[i])];
++    if (platforms.count) [info addObject:[@"Platforms: " stringByAppendingString:[platforms componentsJoinedByString:@", "]]];
++    c.info = [info componentsJoinedByString:@"\n"];
++
++    c.userEditable = v->user_editable;
++    if (v->user_editable) {
++        c.recipients = [NSString stringWithFormat:@"To: choose up to %u friend%s. No friends available: %@", v->user_max_count,
++                                                  v->user_max_count == 1 ? "" : "s", kNoService];
++    } else {
++        NSMutableArray<NSString *> *to = [NSMutableArray array];
++        for (uint32_t i = 0; i < v->recipient_count; i++) [to addObject:str(v->recipients[i])];
++        c.recipients = [@"To: " stringByAppendingString:[to componentsJoinedByString:@", "]];
++    }
++    return c;
++}
++
++#if TARGET_OS_OSX
+ @interface GcddPanelController : NSObject <NSWindowDelegate, NSTextViewDelegate>
+ @property(nonatomic) NSPanel *panel;
+ @property(nonatomic) NSTextField *errorLabel;
+@@ -184,40 +224,6 @@ static NSTextField *label(NSString *text, NSFont *font, NSColor *color) {
+ 
+ @end
+ 
+-static GcddContent *content_of(const GcddView *v) {
+-    GcddContent *c = [GcddContent new];
+-    c.serial = v->serial;
+-    c.mode = v->mode;
+-    if (v->mode == GCDD_MODE_RECV) return c;
+-    c.name = str(v->data_name);
+-    c.detail = str(v->data_detail);
+-    c.message = str(v->message);
+-    if (v->thumbnail) c.thumbnail = [NSData dataWithBytes:v->thumbnail length:v->thumbnail_size];
+-
+-    NSMutableArray<NSString *> *info = [NSMutableArray array];
+-    if (v->mode == GCDD_MODE_SEND_URL) {
+-        [info addObject:[NSString stringWithFormat:@"Link: %@%@", str(v->data_url), v->with_item_id ? @" (+ item ID)" : @""]];
+-    } else {
+-        [info addObject:[NSString stringWithFormat:@"Attached game data: %u bytes", v->data_size]];
+-    }
+-    [info addObject:[@"Expires: " stringByAppendingString:describe_expiry(v->expire_minutes)]];
+-    NSMutableArray<NSString *> *platforms = [NSMutableArray array];
+-    for (uint32_t i = 0; i < v->platform_count; i++) [platforms addObject:str(v->platforms[i])];
+-    if (platforms.count) [info addObject:[@"Platforms: " stringByAppendingString:[platforms componentsJoinedByString:@", "]]];
+-    c.info = [info componentsJoinedByString:@"\n"];
+-
+-    c.userEditable = v->user_editable;
+-    if (v->user_editable) {
+-        c.recipients = [NSString stringWithFormat:@"To: choose up to %u friend%s. No friends available: %@", v->user_max_count,
+-                                                  v->user_max_count == 1 ? "" : "s", kNoService];
+-    } else {
+-        NSMutableArray<NSString *> *to = [NSMutableArray array];
+-        for (uint32_t i = 0; i < v->recipient_count; i++) [to addObject:str(v->recipients[i])];
+-        c.recipients = [@"To: " stringByAppendingString:[to componentsJoinedByString:@", "]];
+-    }
+-    return c;
+-}
+-
+ bool ps4_gcdd_ui_show(const GcddView *view) {
+     if (getenv("PS4_RECOMP_HEADLESS") || !NSApp) return false;
+     GcddContent *content = content_of(view);
+@@ -239,3 +245,86 @@ void ps4_gcdd_ui_dismiss(void) {
+         [c.panel orderOut:nil];
+     });
+ }
++
++#else // iOS
++
++// Limits the message to GCDD_MAX_USER_MSG_SIZE characters, as on the console.
++@interface GcddMessageLimit : NSObject <UITextViewDelegate>
++@end
++@implementation GcddMessageLimit
++- (BOOL)textView:(UITextView *)view shouldChangeTextInRange:(NSRange)range replacementText:(NSString *)text {
++    return view.text.length - range.length + text.length <= GCDD_MAX_USER_MSG_SIZE;
++}
++@end
++
++static IosCard *g_card;
++static GcddMessageLimit *g_limit; // text views do not keep their delegate
++
++static void drop_card(void) {
++    [g_card close];
++    g_card = nil;
++}
++
++static void card_show(GcddContent *c) {
++    const BOOL receive = c.mode == GCDD_MODE_RECV;
++    const uint32_t serial = c.serial;
++    UIColor *dim = UIColor.secondaryLabelColor;
++    g_card = [[IosCard alloc] initWithTitle:receive ? @"Received Game Data" : @"Send Game Data"];
++    if (receive) {
++        [g_card addText:[@"Couldn't get game data: " stringByAppendingString:kNoService]
++                   size:14 bold:NO color:UIColor.systemRedColor];
++    } else {
++        UIImage *image = c.thumbnail ? [UIImage imageWithData:c.thumbnail] : nil;
++        if (image) {
++            UIImageView *iv = [[UIImageView alloc] initWithImage:image];
++            iv.contentMode = UIViewContentModeScaleAspectFit;
++            [iv.heightAnchor constraintEqualToConstant:108].active = YES;
++            [g_card addView:iv];
++        }
++        [g_card addText:c.name size:15 bold:YES color:UIColor.whiteColor];
++        [g_card addText:c.detail size:13 bold:NO color:UIColor.whiteColor];
++        [g_card addText:c.info size:12 bold:NO color:dim];
++        UITextView *msg = [UITextView new];
++        msg.text = c.message;
++        msg.font = [UIFont systemFontOfSize:15];
++        msg.layer.cornerRadius = 8;
++        msg.backgroundColor = [UIColor colorWithWhite:1 alpha:0.1];
++        msg.accessibilityLabel = @"Message";
++        if (!g_limit) g_limit = [GcddMessageLimit new];
++        msg.delegate = g_limit;
++        [msg.heightAnchor constraintEqualToConstant:70].active = YES;
++        [g_card addView:msg];
++        [g_card addText:c.recipients size:13 bold:NO color:c.userEditable ? dim : UIColor.whiteColor];
++    }
++    UILabel *error = [g_card addText:@"" size:13 bold:NO color:UIColor.systemRedColor];
++    error.hidden = YES;
++    // Nothing can be received, and a player-chosen recipient list has no friends to choose from.
++    const BOOL can_send = !receive && !c.userEditable;
++    [g_card addButton:receive ? @"Close" : @"Cancel" primary:!can_send enabled:YES action:^{
++        drop_card();
++        ps4_gcdd_finish(serial, GCDD_RESULT_USER_CANCELED);
++    }];
++    [g_card addButton:receive ? @"Use" : @"Send" primary:can_send enabled:can_send action:^{
++        error.text = [@"Couldn't send: " stringByAppendingString:kNoService];
++        error.hidden = NO;
++    }];
++    [g_card show];
++}
++
++bool ps4_gcdd_ui_show(const GcddView *view) {
++    if (!ios_ui_available()) return false;
++    GcddContent *content = content_of(view);
++    dispatch_async(dispatch_get_main_queue(), ^{
++        drop_card(); // one the game left open
++        card_show(content);
++    });
++    return true;
++}
++
++void ps4_gcdd_ui_dismiss(void) {
++    dispatch_async(dispatch_get_main_queue(), ^{
++        drop_card();
++    });
++}
++
++#endif
+diff --git a/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_draw.mm b/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_draw.mm
+index 387d076..8a537fb 100644
+--- a/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_draw.mm
++++ b/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_draw.mm
+@@ -3252,7 +3252,9 @@ MTLCompileOptions* CompileOptions() {
+     opt.fastMathEnabled = NO;
+ #pragma clang diagnostic pop
+     opt.preserveInvariance = YES;
++#if TARGET_OS_OSX
+     if (@available(macOS 15.0, *)) opt.enableLogging = YES; // the loop budget's message
++#endif
+     return opt;
+ }
+ 
+@@ -3505,7 +3507,11 @@ std::string FinalMslStr(const char* raw_msl, bool invariant_pos) {
+         return e ? (uint32_t)strtoul(e, nullptr, 0) : ps4gnm::kShaderLoopBudget;
+     }();
+     bool log = false;
++    // PlayCover's iOS shader compiler does not declare os_log_default. Keep
++    // every iteration guard, but emit its optional diagnostic only on macOS.
++#if TARGET_OS_OSX
+     if (@available(macOS 15.0, *)) log = true;
++#endif
+     return ps4gnm::AddLoopBudget(msl_str, budget, log, Fnv(msl_str.data(), msl_str.size()));
+ }
+ 
+diff --git a/pkg/runtime/modules/libSceIme/ps4_ime_ui.m b/pkg/runtime/modules/libSceIme/ps4_ime_ui.m
+index 3505336..4d06348 100644
+--- a/pkg/runtime/modules/libSceIme/ps4_ime_ui.m
++++ b/pkg/runtime/modules/libSceIme/ps4_ime_ui.m
+@@ -4,10 +4,16 @@
+ // A text field with the Enter button (labelled like OrbisImeEnterLabel) and a Close button; the
+ // field reports edits, caret moves, Enter and Close to ps4_ime.c with the view serial.
+ 
++#include <TargetConditionals.h>
++#if TARGET_OS_OSX
+ #import <Cocoa/Cocoa.h>
++#else
++#import "ios_ui.h"
++#endif
+ #include "ps4_ime.h"
+ #include "ps4_ime_ui.h"
+ 
++#if TARGET_OS_OSX
+ static NSString *enter_title(uint32_t label) {
+     switch (label) {
+     case 1: return @"Send";
+@@ -197,3 +203,62 @@ void ps4_ime_ui_dismiss(void) {
+         g_controller = nil;
+     });
+ }
++
++#else // iOS
++
++static IosTextCard *g_card;
++
++static NSString *ns_text(const uint16_t *text, uint32_t len) {
++    return text ? [NSString stringWithCharacters:(const unichar *)text length:len] : @"";
++}
++
++bool ps4_ime_ui_show(const ImeView *view) {
++    if (!ios_ui_available()) return false;
++    const uint32_t serial = view->serial, max = view->max_text_length, label = view->enter_label, caret = view->caret;
++    const BOOL multiline = (view->option & ORBIS_IME_OPTION_MULTILINE) != 0;
++    const BOOL password = (view->option & ORBIS_IME_OPTION_PASSWORD) != 0;
++    NSString *title = nil;
++    NSString *placeholder = nil;
++    NSString *text = ns_text(view->text, view->text_len);
++    dispatch_async(dispatch_get_main_queue(), ^{
++        [g_card close];
++        g_card = [IosTextCard new];
++        g_card.serial = serial;
++        g_card.edited = ^(NSString *s, NSUInteger at) {
++            unichar *units = malloc((s.length + 1) * sizeof(unichar));
++            if (!units) return;
++            [s getCharacters:units range:NSMakeRange(0, s.length)];
++            ps4_ime_text_edited(serial, units, (uint32_t)s.length, (uint32_t)at);
++            free(units);
++        };
++        g_card.caretMoved = ^(NSUInteger at) { ps4_ime_caret_moved(serial, (uint32_t)at); };
++        [g_card showTitle:title.length ? title : @"PlayStation 4 keyboard"
++              placeholder:placeholder text:text caret:caret maxLength:max multiline:multiline password:password
++               enterLabel:label closeTitle:@"Close"
++                    enter:^{ ps4_ime_enter_pressed(serial); }
++                   cancel:^{ ps4_ime_close_pressed(serial); }];
++    });
++    return true;
++}
++
++void ps4_ime_ui_set_text(uint32_t serial, const uint16_t *text, uint32_t len, uint32_t caret) {
++    NSString *s = ns_text(text, len);
++    dispatch_async(dispatch_get_main_queue(), ^{
++        if (g_card.serial == serial && !g_card.closed) [g_card setText:s caret:caret];
++    });
++}
++
++void ps4_ime_ui_set_caret(uint32_t serial, uint32_t caret) {
++    dispatch_async(dispatch_get_main_queue(), ^{
++        if (g_card.serial == serial && !g_card.closed) [g_card setCaret:caret];
++    });
++}
++
++void ps4_ime_ui_dismiss(void) {
++    dispatch_async(dispatch_get_main_queue(), ^{
++        [g_card close];
++        g_card = nil;
++    });
++}
++
++#endif
+diff --git a/pkg/runtime/modules/libSceImeDialog/ps4_ime_dialog_ui.m b/pkg/runtime/modules/libSceImeDialog/ps4_ime_dialog_ui.m
+index 805cfc2..ca1373e 100644
+--- a/pkg/runtime/modules/libSceImeDialog/ps4_ime_dialog_ui.m
++++ b/pkg/runtime/modules/libSceImeDialog/ps4_ime_dialog_ui.m
+@@ -4,10 +4,16 @@
+ // title, a text field with the placeholder, and OK (labelled like OrbisImeEnterLabel) / Cancel.
+ // Edits and the result go to ps4_ime_dialog.c with the view serial.
+ 
++#include <TargetConditionals.h>
++#if TARGET_OS_OSX
+ #import <Cocoa/Cocoa.h>
++#else
++#import "ios_ui.h"
++#endif
+ #include "ps4_ime_dialog.h"
+ #include "ps4_ime_dialog_ui.h"
+ 
++#if TARGET_OS_OSX
+ static NSString *enter_title(uint32_t label) {
+     switch (label) {
+     case 1: return @"Send";
+@@ -167,3 +173,55 @@ void ps4_ime_dialog_ui_dismiss(void) {
+         g_controller = nil;
+     });
+ }
++
++#else // iOS
++
++static IosTextCard *g_card;
++
++static NSString *ns_text(const uint16_t *text, uint32_t len) {
++    return text ? [NSString stringWithCharacters:(const unichar *)text length:len] : @"";
++}
++
++bool ps4_ime_dialog_ui_show(const ImeDialogView *view) {
++    if (!ios_ui_available()) return false;
++    const uint32_t serial = view->serial, max = view->max_text_length, label = view->enter_label, caret = view->caret;
++    const BOOL multiline = (view->option & ORBIS_IME_OPTION_MULTILINE) != 0;
++    const BOOL password = (view->option & ORBIS_IME_OPTION_PASSWORD) != 0;
++    NSString *title = ns_text(view->title, view->title_len);
++    NSString *placeholder = ns_text(view->placeholder, view->placeholder_len);
++    NSString *text = ns_text(view->text, view->text_len);
++    dispatch_async(dispatch_get_main_queue(), ^{
++        [g_card close];
++        g_card = [IosTextCard new];
++        g_card.serial = serial;
++        g_card.edited = ^(NSString *s, NSUInteger at) {
++            unichar *units = malloc((s.length + 1) * sizeof(unichar));
++            if (!units) return;
++            [s getCharacters:units range:NSMakeRange(0, s.length)];
++            ps4_ime_dialog_text_edited(serial, units, (uint32_t)s.length, (uint32_t)at);
++            free(units);
++        };
++        [g_card showTitle:title.length ? title : @"PlayStation 4 keyboard"
++              placeholder:placeholder text:text caret:caret maxLength:max multiline:multiline password:password
++               enterLabel:label closeTitle:@"Cancel"
++                    enter:^{ ps4_ime_dialog_finish(serial, true); }
++                   cancel:^{ ps4_ime_dialog_finish(serial, false); }];
++    });
++    return true;
++}
++
++void ps4_ime_dialog_ui_set_text(uint32_t serial, const uint16_t *text, uint32_t len, uint32_t caret) {
++    NSString *s = ns_text(text, len);
++    dispatch_async(dispatch_get_main_queue(), ^{
++        if (g_card.serial == serial && !g_card.closed) [g_card setText:s caret:caret];
++    });
++}
++
++void ps4_ime_dialog_ui_dismiss(void) {
++    dispatch_async(dispatch_get_main_queue(), ^{
++        [g_card close];
++        g_card = nil;
++    });
++}
++
++#endif
+diff --git a/pkg/runtime/modules/libSceInvitationDialog/ps4_invitation_dialog_ui.m b/pkg/runtime/modules/libSceInvitationDialog/ps4_invitation_dialog_ui.m
+index fdc2691..91b7bf7 100644
+--- a/pkg/runtime/modules/libSceInvitationDialog/ps4_invitation_dialog_ui.m
++++ b/pkg/runtime/modules/libSceInvitationDialog/ps4_invitation_dialog_ui.m
+@@ -10,10 +10,16 @@
+ // the pending invitations, of which there are none for the same reason, so Accept and Decline
+ // stay disabled and only Cancel finishes the dialog.
+ 
++#include <TargetConditionals.h>
++#if TARGET_OS_OSX
+ #import <Cocoa/Cocoa.h>
++#else
++#import "ios_ui.h"
++#endif
+ #include "ps4_invitation_dialog.h"
+ #include <stdlib.h>
+ 
++#if TARGET_OS_OSX
+ @interface InvitationDialogPanelController : NSObject <NSWindowDelegate>
+ @property(nonatomic) NSPanel *panel;
+ @property(nonatomic) uint32_t serial;
+@@ -168,3 +174,58 @@ void ps4_invitation_dialog_ui_dismiss(void) {
+         [c.panel orderOut:nil];
+     });
+ }
++
++#else // iOS
++
++static IosCard *g_card;
++
++static void drop_card(void) {
++    [g_card close];
++    g_card = nil;
++}
++
++bool ps4_invitation_dialog_ui_show(const InvitationDialogView *view) {
++    if (!ios_ui_available()) return false;
++    const uint32_t serial = view->serial;
++    const BOOL send_mode = view->mode == INVITATION_DIALOG_MODE_SEND, editable = view->userEditable;
++    NSString *session = [NSString stringWithUTF8String:view->sessionId] ?: @"";
++    NSString *message = [NSString stringWithUTF8String:view->message] ?: @"";
++    dispatch_async(dispatch_get_main_queue(), ^{
++        drop_card(); // one the game left open
++        g_card = [[IosCard alloc] initWithTitle:send_mode ? @"Send Invitation" : @"Invitations"];
++        void (^cancel)(void) = ^{
++            drop_card();
++            ps4_invitation_dialog_finish(serial, INVITATION_DIALOG_RESULT_USER_CANCELED);
++        };
++        if (send_mode) {
++            if (session.length) [g_card addText:[@"Session: " stringByAppendingString:session]];
++            if (editable) {
++                [g_card addText:@"Select friends to invite:"];
++                [g_card addText:@"No friends available. Add friends from the friends overlay."
++                           size:13 bold:NO color:UIColor.secondaryLabelColor];
++            }
++            if (message.length) [g_card addText:[@"Message: " stringByAppendingString:message]];
++            [g_card addButton:@"Cancel" primary:editable enabled:YES action:cancel];
++            // Send needs a recipient: with the picker, one the player selected (none can be).
++            [g_card addButton:@"Send" primary:!editable enabled:!editable action:^{
++                drop_card();
++                ps4_invitation_dialog_send(serial);
++            }];
++        } else {
++            [g_card addText:@"You have no pending invitations."];
++            [g_card addButton:@"Decline" primary:NO enabled:NO action:nil];
++            [g_card addButton:@"Accept" primary:NO enabled:NO action:nil];
++            [g_card addButton:@"Cancel" primary:YES enabled:YES action:cancel];
++        }
++        [g_card show];
++    });
++    return true;
++}
++
++void ps4_invitation_dialog_ui_dismiss(void) {
++    dispatch_async(dispatch_get_main_queue(), ^{
++        drop_card();
++    });
++}
++
++#endif
+diff --git a/pkg/runtime/modules/libSceMsgDialog/ps4_msg_dialog_ui.m b/pkg/runtime/modules/libSceMsgDialog/ps4_msg_dialog_ui.m
+index 384a86b..5e2292b 100644
+--- a/pkg/runtime/modules/libSceMsgDialog/ps4_msg_dialog_ui.m
++++ b/pkg/runtime/modules/libSceMsgDialog/ps4_msg_dialog_ui.m
+@@ -6,7 +6,12 @@
+ // it is up; the panel has no close box, as the console dialog cannot be dismissed without a
+ // button.
+ 
++#include <TargetConditionals.h>
++#if TARGET_OS_OSX
+ #import <Cocoa/Cocoa.h>
++#else
++#import "ios_ui.h"
++#endif
+ #include "ps4_msg_dialog.h"
+ #include <stdlib.h>
+ 
+@@ -37,6 +42,7 @@ static const char *const k_system_texts[] = {
+     "Warning: profile picture and name are not set",
+ };
+ 
++#if TARGET_OS_OSX
+ static const CGFloat kButtonWidth = 100;
+ 
+ @interface MsgDialogPanelController : NSObject
+@@ -223,3 +229,85 @@ void ps4_msg_dialog_ui_dismiss(void) {
+         drop_controller();
+     });
+ }
++
++#else // iOS
++
++static IosCard *g_card;
++static UILabel *g_text;
++static UIProgressView *g_bar;
++static uint32_t g_serial;
++
++static NSString *ns_string(const char *s) {
++    NSString *str = s ? [NSString stringWithUTF8String:s] : nil;
++    return str ? str : @"";
++}
++
++static void drop_card(void) {
++    [g_card close];
++    g_card = nil;
++    g_text = nil;
++    g_bar = nil;
++}
++
++static void add_button(NSString *title, BOOL primary, uint32_t button_id, int32_t result) {
++    const uint32_t serial = g_serial;
++    [g_card addButton:title primary:primary enabled:YES action:^{
++        drop_card();
++        ps4_msg_dialog_finish(serial, button_id, result);
++    }];
++}
++
++bool ps4_msg_dialog_ui_show(const MsgDialogView *view) {
++    if (!ios_ui_available()) return false;
++    // The view's strings belong to the library; take copies before leaving this thread.
++    const uint32_t serial = view->serial, mode = view->mode, type = view->type;
++    NSString *msg = mode == MSG_DIALOG_MODE_SYSTEM_MSG ? ns_string(k_system_texts[type]) : ns_string(view->msg);
++    NSString *b1 = nil, *b2 = nil;
++    if (mode == MSG_DIALOG_MODE_USER_MSG) {
++        const bool own = type == MSG_DIALOG_BUTTON_TYPE_2BUTTONS;
++        const char *t1 = own ? view->button1 : k_button_texts[type].text1;
++        const char *t2 = own ? view->button2 : k_button_texts[type].text2;
++        if (own || t1) b1 = ns_string(t1);
++        if (own || t2) b2 = ns_string(t2);
++    }
++    dispatch_async(dispatch_get_main_queue(), ^{
++        drop_card(); // one the game left open
++        g_serial = serial;
++        g_card = [[IosCard alloc] initWithTitle:nil];
++        g_text = [g_card addText:msg size:17 bold:NO color:UIColor.whiteColor];
++        if (mode == MSG_DIALOG_MODE_USER_MSG) {
++            const BOOL focus_first = type < MSG_DIALOG_BUTTON_TYPE_YESNO_FOCUS_NO || !b2;
++            // a cancel button cancels, No and BUTTON2 report themselves
++            const bool cancels = type == MSG_DIALOG_BUTTON_TYPE_OK_CANCEL || type == MSG_DIALOG_BUTTON_TYPE_WAIT_CANCEL ||
++                                 type == MSG_DIALOG_BUTTON_TYPE_OK_CANCEL_FOCUS_CANCEL;
++            if (b2) add_button(b2, !focus_first, cancels ? MSG_DIALOG_BUTTON_ID_INVALID : MSG_DIALOG_BUTTON_ID_BUTTON2,
++                               cancels ? MSG_DIALOG_RESULT_USER_CANCELED : MSG_DIALOG_RESULT_OK);
++            if (b1) add_button(b1, focus_first, MSG_DIALOG_BUTTON_ID_BUTTON1, MSG_DIALOG_RESULT_OK);
++        } else if (mode == MSG_DIALOG_MODE_PROGRESS_BAR) {
++            g_bar = [g_card addProgress:0];
++            if (type == MSG_DIALOG_PROGRESSBAR_TYPE_PERCENTAGE_CANCEL)
++                add_button(@"Cancel", NO, MSG_DIALOG_BUTTON_ID_INVALID, MSG_DIALOG_RESULT_USER_CANCELED);
++        } else {
++            add_button(@"OK", YES, MSG_DIALOG_BUTTON_ID_BUTTON1, MSG_DIALOG_RESULT_OK);
++        }
++        [g_card show];
++    });
++    return true;
++}
++
++void ps4_msg_dialog_ui_progress(uint32_t serial, const char *msg, uint32_t value) {
++    NSString *text = ns_string(msg);
++    dispatch_async(dispatch_get_main_queue(), ^{
++        if (!g_card || g_serial != serial) return;
++        g_text.text = text;
++        ios_progress_set(g_bar, value);
++    });
++}
++
++void ps4_msg_dialog_ui_dismiss(void) {
++    dispatch_async(dispatch_get_main_queue(), ^{
++        drop_card();
++    });
++}
++
++#endif
+diff --git a/pkg/runtime/modules/libSceMusicPlayerService/ps4_music_player_audio.c b/pkg/runtime/modules/libSceMusicPlayerService/ps4_music_player_audio.c
+index 1a2b5c2..2e49ef0 100644
+--- a/pkg/runtime/modules/libSceMusicPlayerService/ps4_music_player_audio.c
++++ b/pkg/runtime/modules/libSceMusicPlayerService/ps4_music_player_audio.c
+@@ -6,6 +6,11 @@
+ 
+ #include <AudioToolbox/AudioToolbox.h>
+ #include <CoreFoundation/CoreFoundation.h>
++#include <TargetConditionals.h>
++#if !TARGET_OS_OSX
++#include "ios_audio.h"
++#define kAudioUnitSubType_DefaultOutput kAudioUnitSubType_RemoteIO
++#endif
+ #include <pthread.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+@@ -187,6 +192,9 @@ static AudioComponentInstance unit_open(Ps4MpsStream *s) {
+     desc.componentType = kAudioUnitType_Output;
+     desc.componentSubType = kAudioUnitSubType_DefaultOutput;
+     desc.componentManufacturer = kAudioUnitManufacturer_Apple;
++#if !TARGET_OS_OSX
++    ios_audio_session_start(0);
++#endif
+     AudioComponent comp = AudioComponentFindNext(NULL, &desc);
+     AudioComponentInstance unit = NULL;
+     if (!comp || AudioComponentInstanceNew(comp, &unit) != noErr) return NULL;
+diff --git a/pkg/runtime/modules/libSceNetCtl/ps4_netctl.c b/pkg/runtime/modules/libSceNetCtl/ps4_netctl.c
+index 84b891a..dce3977 100644
+--- a/pkg/runtime/modules/libSceNetCtl/ps4_netctl.c
++++ b/pkg/runtime/modules/libSceNetCtl/ps4_netctl.c
+@@ -19,7 +19,12 @@
+ #include <ifaddrs.h>
+ #include <net/if.h>
+ #include <net/if_dl.h>
++#include <TargetConditionals.h>
++#if TARGET_OS_OSX
+ #include <net/route.h>
++#else
++#include "net/route.h" // ios/compat: the iOS SDK has no routing socket header
++#endif
+ #include <netinet/in.h>
+ #include <pthread.h>
+ #include <stdio.h>
+diff --git a/pkg/runtime/modules/libSceNpCommerce/ps4_np_commerce_ui.m b/pkg/runtime/modules/libSceNpCommerce/ps4_np_commerce_ui.m
+index 9f07f17..ab585f9 100644
+--- a/pkg/runtime/modules/libSceNpCommerce/ps4_np_commerce_ui.m
++++ b/pkg/runtime/modules/libSceNpCommerce/ps4_np_commerce_ui.m
+@@ -9,7 +9,12 @@
+ //    or right, inset by the layout's safe-area scale), drawn by a borderless child window that
+ //    ignores the mouse and follows the game window.
+ 
++#include <TargetConditionals.h>
++#if TARGET_OS_OSX
+ #import <Cocoa/Cocoa.h>
++#else
++#import "ios_ui.h"
++#endif
+ #include "ps4_np_commerce.h"
+ #include "ps4_metal_screen.h"
+ #include <stdlib.h>
+@@ -65,13 +70,6 @@ static NSString *describe_features(uint64_t features) {
+     return @"unknown";
+ }
+ 
+-static NSTextField *label(NSString *text, NSFont *font) {
+-    NSTextField *t = [NSTextField wrappingLabelWithString:text];
+-    t.font = font;
+-    t.selectable = YES;
+-    return t;
+-}
+-
+ // The lines shown for the targets: "service:product-sku" labels are split in CHECKOUT and
+ // DOWNLOADLIST modes, other labels are shown as they are.
+ static NSString *targets_text(const NpCommerceView *v) {
+@@ -104,6 +102,14 @@ static NSString *targets_text(const NpCommerceView *v) {
+     return out;
+ }
+ 
++#if TARGET_OS_OSX
++static NSTextField *label(NSString *text, NSFont *font) {
++    NSTextField *t = [NSTextField wrappingLabelWithString:text];
++    t.font = font;
++    t.selectable = YES;
++    return t;
++}
++
+ @interface NpCommercePanelController : NSObject <NSWindowDelegate>
+ @property(nonatomic) NSPanel *panel;
+ @property(nonatomic) uint32_t serial;
+@@ -347,3 +353,134 @@ void ps4_np_commerce_ui_icon(bool shown, int32_t pos, int32_t layout) {
+         }
+     });
+ }
++
++#else // iOS
++
++static IosCard *g_card;
++
++static void drop_card(void) {
++    [g_card close];
++    g_card = nil;
++}
++
++static void card_show(const NpCommerceView *v) {
++    const uint32_t serial = v->serial;
++    NSString *title = mode_title(v->mode);
++    if (v->targetCount == 1 && (v->mode == NP_COMMERCE_MODE_PRODUCT || v->mode == NP_COMMERCE_MODE_CATEGORY))
++        title = [NSString stringWithFormat:@"%@: %s", title, v->targets[0]];
++    g_card = [[IosCard alloc] initWithTitle:title];
++    [g_card addText:mode_description(v->mode)];
++    UIColor *dim = UIColor.secondaryLabelColor;
++    [g_card addText:v->userName[0] ? [NSString stringWithFormat:@"User: %s (id %d)", v->userName, v->userId]
++                                   : [NSString stringWithFormat:@"User id: %d", v->userId]
++               size:13 bold:NO color:dim];
++    if (v->mode != NP_COMMERCE_MODE_PRODUCT_CODE && v->mode != NP_COMMERCE_MODE_PLUS)
++        [g_card addText:[NSString stringWithFormat:@"Service label: %u", v->serviceLabel] size:13 bold:NO color:dim];
++    if (v->mode == NP_COMMERCE_MODE_PLUS)
++        [g_card addText:[@"Plus feature: " stringByAppendingString:describe_features(v->features)]];
++    if (v->targetCount == 0) {
++        [g_card addText:mode_empty_text(v->mode)];
++    } else {
++        [g_card addText:v->targetCount == 1 ? @"Target:" : @"Targets:" size:13 bold:NO color:dim];
++        [g_card addText:targets_text(v)].textAlignment = NSTextAlignmentNatural;
++    }
++    NSString *action = mode_action(v->mode);
++    [g_card addButton:@"Close" primary:action == nil enabled:YES action:^{
++        drop_card();
++        ps4_np_commerce_finish(serial, NP_COMMERCE_RESULT_USER_CANCELED);
++    }];
++    if (action) {
++        [g_card addButton:action primary:YES enabled:YES action:^{
++            drop_card();
++            ps4_np_commerce_finish(serial, NP_COMMERCE_RESULT_PURCHASED);
++        }];
++    }
++    [g_card show];
++}
++
++bool ps4_np_commerce_ui_show(const NpCommerceView *view) {
++    if (!ios_ui_available()) return false;
++    NpCommerceView *copy = malloc(sizeof(*copy));
++    if (!copy) return false;
++    *copy = *view;
++    dispatch_async(dispatch_get_main_queue(), ^{
++        drop_card(); // one the game left open
++        card_show(copy);
++        free(copy);
++    });
++    return true;
++}
++
++void ps4_np_commerce_ui_dismiss(void) {
++    dispatch_async(dispatch_get_main_queue(), ^{
++        drop_card();
++    });
++}
++
++// --- Store icon ---------------------------------------------------------------------------
++
++static UIView *g_icon;
++
++static CGFloat layout_scale(int32_t layout) {
++    switch (layout) {
++    case NP_COMMERCE_ICON_LAYOUT_FIXED_90: return 0.90;
++    case NP_COMMERCE_ICON_LAYOUT_FOLLOW_SAFE_AREA: return 0.95;
++    default: return 1.0;
++    }
++}
++
++static void icon_show(int32_t pos, int32_t layout) {
++    [g_icon removeFromSuperview];
++    g_icon = nil;
++    UIView *game = (__bridge UIView *)ps4_metal_screen_get_window();
++    if (!game) return; // no game picture yet: nothing to draw over
++    const CGFloat size = 52, pad = 16, inset = (1 - layout_scale(layout)) * 0.5;
++    UIImageView *icon = [[UIImageView alloc]
++        initWithImage:[UIImage systemImageNamed:@"bag.fill"
++                              withConfiguration:[UIImageSymbolConfiguration
++                                                    configurationWithPointSize:22 weight:UIImageSymbolWeightSemibold]]];
++    icon.contentMode = UIViewContentModeCenter;
++    icon.tintColor = UIColor.whiteColor;
++    icon.backgroundColor = [UIColor colorWithRed:0 green:55 / 255.0 blue:145 / 255.0 alpha:230 / 255.0];
++    icon.layer.cornerRadius = 10;
++    icon.layer.borderWidth = 2;
++    icon.layer.borderColor = [UIColor colorWithWhite:1 alpha:210 / 255.0].CGColor;
++    icon.accessibilityLabel = @"Store";
++    icon.isAccessibilityElement = YES;
++    icon.translatesAutoresizingMaskIntoConstraints = NO;
++    [game addSubview:icon];
++    // The inset is a share of the picture's size: spacers follow it when the view changes.
++    UILayoutGuide *in = [UILayoutGuide new];
++    [game addLayoutGuide:in];
++    NSLayoutConstraint *x;
++    switch (pos) {
++    case NP_COMMERCE_ICON_POS_LEFT: x = [icon.leadingAnchor constraintEqualToAnchor:in.leadingAnchor constant:pad]; break;
++    case NP_COMMERCE_ICON_POS_RIGHT: x = [icon.trailingAnchor constraintEqualToAnchor:in.trailingAnchor constant:-pad]; break;
++    default: x = [icon.centerXAnchor constraintEqualToAnchor:in.centerXAnchor]; break;
++    }
++    [NSLayoutConstraint activateConstraints:@[
++        [in.centerXAnchor constraintEqualToAnchor:game.centerXAnchor],
++        [in.centerYAnchor constraintEqualToAnchor:game.centerYAnchor],
++        [in.widthAnchor constraintEqualToAnchor:game.widthAnchor multiplier:1 - 2 * inset],
++        [in.heightAnchor constraintEqualToAnchor:game.heightAnchor multiplier:1 - 2 * inset],
++        [icon.widthAnchor constraintEqualToConstant:size],
++        [icon.heightAnchor constraintEqualToConstant:size],
++        [icon.bottomAnchor constraintEqualToAnchor:in.bottomAnchor constant:-pad],
++        x,
++    ]];
++    g_icon = icon;
++}
++
++void ps4_np_commerce_ui_icon(bool shown, int32_t pos, int32_t layout) {
++    if (!ios_ui_available()) return;
++    dispatch_async(dispatch_get_main_queue(), ^{
++        if (shown) {
++            icon_show(pos, layout);
++        } else {
++            [g_icon removeFromSuperview];
++            g_icon = nil;
++        }
++    });
++}
++
++#endif
+diff --git a/pkg/runtime/modules/libSceNpProfileDialog/ps4_np_profile_dialog_ui.m b/pkg/runtime/modules/libSceNpProfileDialog/ps4_np_profile_dialog_ui.m
+index 36e81b0..a302d96 100644
+--- a/pkg/runtime/modules/libSceNpProfileDialog/ps4_np_profile_dialog_ui.m
++++ b/pkg/runtime/modules/libSceNpProfileDialog/ps4_np_profile_dialog_ui.m
+@@ -8,18 +8,15 @@
+ // The profile card cannot load without an NP server sign-in (ps4_np_profile_dialog.c), so the
+ // window shows shadPS4's load-failure message and no mode action.
+ 
++#include <TargetConditionals.h>
++#if TARGET_OS_OSX
+ #import <Cocoa/Cocoa.h>
++#else
++#import "ios_ui.h"
++#endif
+ #include "ps4_np_profile_dialog.h"
+ #include <stdlib.h>
+ 
+-@interface NpProfileDialogPanelController : NSObject <NSWindowDelegate>
+-@property(nonatomic) NSPanel *panel;
+-@property(nonatomic) uint32_t serial;
+-@property(nonatomic) BOOL done;
+-@end
+-
+-static NpProfileDialogPanelController *g_controller;
+-
+ static NSString *mode_title(uint32_t mode) {
+     switch (mode) {
+     case NP_PROFILE_DIALOG_MODE_FRIEND_REQUEST:
+@@ -46,6 +43,15 @@ static NSString *mode_subtitle(uint32_t mode) {
+     }
+ }
+ 
++#if TARGET_OS_OSX
++@interface NpProfileDialogPanelController : NSObject <NSWindowDelegate>
++@property(nonatomic) NSPanel *panel;
++@property(nonatomic) uint32_t serial;
++@property(nonatomic) BOOL done;
++@end
++
++static NpProfileDialogPanelController *g_controller;
++
+ @implementation NpProfileDialogPanelController
+ 
+ - (void)closeDialog:(id)sender {
+@@ -141,3 +147,42 @@ void ps4_np_profile_dialog_ui_dismiss(void) {
+         [c.panel orderOut:nil];
+     });
+ }
++
++#else // iOS
++
++static IosCard *g_card;
++
++bool ps4_np_profile_dialog_ui_show(const NpProfileDialogView *view) {
++    if (!ios_ui_available()) return false;
++    const uint32_t serial = view->serial, mode = view->mode;
++    NSString *target = [NSString stringWithUTF8String:view->target] ?: @"";
++    dispatch_async(dispatch_get_main_queue(), ^{
++        [g_card close]; // one the game left open
++        g_card = [[IosCard alloc] initWithTitle:mode_title(mode)];
++        UIImageView *avatar = [[UIImageView alloc]
++            initWithImage:[UIImage systemImageNamed:@"person.crop.circle.fill"
++                                  withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:64]]];
++        avatar.contentMode = UIViewContentModeCenter;
++        avatar.tintColor = UIColor.secondaryLabelColor;
++        [g_card addView:avatar];
++        [g_card addText:target size:16 bold:YES color:UIColor.whiteColor];
++        [g_card addText:mode_subtitle(mode) size:13 bold:NO color:UIColor.secondaryLabelColor];
++        [g_card addText:@"This player's profile could not be loaded." size:14 bold:NO color:UIColor.systemRedColor];
++        [g_card addButton:@"Close" primary:YES enabled:YES action:^{
++            [g_card close];
++            g_card = nil;
++            ps4_np_profile_dialog_finish(serial, NP_PROFILE_DIALOG_RESULT_USER_CANCELED);
++        }];
++        [g_card show];
++    });
++    return true;
++}
++
++void ps4_np_profile_dialog_ui_dismiss(void) {
++    dispatch_async(dispatch_get_main_queue(), ^{
++        [g_card close];
++        g_card = nil;
++    });
++}
++
++#endif
+diff --git a/pkg/runtime/modules/libScePad/ps4_pad.m b/pkg/runtime/modules/libScePad/ps4_pad.m
+index c01feb4..bcca7ca 100644
+--- a/pkg/runtime/modules/libScePad/ps4_pad.m
++++ b/pkg/runtime/modules/libScePad/ps4_pad.m
+@@ -1,4 +1,10 @@
++#include <TargetConditionals.h>
++#if TARGET_OS_OSX
+ #import <Cocoa/Cocoa.h>
++#else
++#import <Foundation/Foundation.h>
++#include "touch_input.h" // the on-screen controls (app/)
++#endif
+ #import <CoreHaptics/CoreHaptics.h>
+ #import <GameController/GameController.h>
+ #include <IOKit/hidsystem/IOLLEvent.h>
+@@ -154,6 +160,18 @@ static PadMotionSample virtual_sample(uint64_t t_us) {
+   return s;
+ }
+ 
++#if !TARGET_OS_OSX
++_Static_assert(PORT_PAD_L3 == ORBIS_PAD_BUTTON_L3 && PORT_PAD_R3 == ORBIS_PAD_BUTTON_R3 &&
++                   PORT_PAD_OPTIONS == ORBIS_PAD_BUTTON_OPTIONS && PORT_PAD_UP == ORBIS_PAD_BUTTON_UP &&
++                   PORT_PAD_RIGHT == ORBIS_PAD_BUTTON_RIGHT && PORT_PAD_DOWN == ORBIS_PAD_BUTTON_DOWN &&
++                   PORT_PAD_LEFT == ORBIS_PAD_BUTTON_LEFT && PORT_PAD_L2 == ORBIS_PAD_BUTTON_L2 &&
++                   PORT_PAD_R2 == ORBIS_PAD_BUTTON_R2 && PORT_PAD_L1 == ORBIS_PAD_BUTTON_L1 &&
++                   PORT_PAD_R1 == ORBIS_PAD_BUTTON_R1 && PORT_PAD_TRIANGLE == ORBIS_PAD_BUTTON_TRIANGLE &&
++                   PORT_PAD_CIRCLE == ORBIS_PAD_BUTTON_CIRCLE && PORT_PAD_CROSS == ORBIS_PAD_BUTTON_CROSS &&
++                   PORT_PAD_SQUARE == ORBIS_PAD_BUTTON_SQUARE && PORT_PAD_TOUCH_PAD == ORBIS_PAD_BUTTON_TOUCH_PAD,
++               "touch_input.h button bits match ScePadButton");
++#endif
++
+ static PadHandleSlot *find_slot(int32_t handle) {
+   for (int i = 0; i < MAX_PAD_HANDLES; i++) {
+     if (g_pad_slots[i].in_use && g_pad_slots[i].handle == handle) return &g_pad_slots[i];
+@@ -975,6 +993,28 @@ int32_t scePadReadState(int32_t handle, OrbisPadData *data) {
+   uint8_t l2 = g_key_l2;
+   uint8_t r2 = g_key_r2;
+   ps4_pad_control_file(&buttons, &lx, &ly, &rx, &ry);
++#if !TARGET_OS_OSX
++  // The on-screen controls. A physical controller, read below, wins over a stick they move.
++  PortTouchState touch;
++  PortTouchRead(get_time_micros(), &touch);
++  buttons |= touch.buttons;
++  if (touch.l2 > l2) l2 = touch.l2;
++  if (touch.r2 > r2) r2 = touch.r2;
++  if (touch.lx != 128 || touch.ly != 128) {
++    lx = touch.lx;
++    ly = touch.ly;
++  }
++  if (touch.rx != 128 || touch.ry != 128) {
++    rx = touch.rx;
++    ry = touch.ry;
++  }
++  static bool touch_shake;
++  if (touch.shake != touch_shake) { // as the shake key does
++    touch_shake = touch.shake;
++    if (touch_shake) start_shake(script_us, UINT64_MAX, 1.0, 6.0);
++    else g_shake.end_us = script_us;
++  }
++#endif
+ 
+   PadMotionSample motion = virtual_sample(script_us);
+   ps4_pad_touch_input touch_in = {{0, 0}, {0, 0}, false, false};
+diff --git a/pkg/runtime/modules/libSceSaveDataDialog/ps4_savedata_dialog.m b/pkg/runtime/modules/libSceSaveDataDialog/ps4_savedata_dialog.m
+index f20210a..4319d47 100644
+--- a/pkg/runtime/modules/libSceSaveDataDialog/ps4_savedata_dialog.m
++++ b/pkg/runtime/modules/libSceSaveDataDialog/ps4_savedata_dialog.m
+@@ -19,7 +19,12 @@
+ // ProgressBarSetValue need a RUNNING dialog. Dialogs that stay up until the game closes them
+ // (progress bar, "Saving..." message, user message without buttons) are shown as a
+ // non-modal panel; the progress bar mode adds a bar fed by the ProgressBar calls (percent).
++#include <TargetConditionals.h>
++#if TARGET_OS_OSX
+ #import <Cocoa/Cocoa.h>
++#else
++#import "ios_ui.h"
++#endif
+ #include "ps4_savedata_dialog.h"
+ #include "ps4_common_dialog.h"
+ #include "ps4_savedata.h"
+@@ -131,9 +136,14 @@ static char g_sdd_sel_dir[SDD_DIRNAME_SIZE];
+ static bool g_sdd_sel_has_param;
+ static Ps4SaveDataParam g_sdd_sel_param;
+ static uint32_t g_sdd_sdk_version;
++#if TARGET_OS_OSX
+ static NSAlert *g_sdd_alert; // main thread only
+ static NSPanel *g_sdd_panel;  // main thread only: the panel of a dialog that waits for Close
+ static NSProgressIndicator *g_sdd_panel_bar;
++#else
++static IosCard *g_sdd_card; // main thread only: an alert, or the panel of a dialog that waits for Close
++static UIProgressView *g_sdd_panel_bar;
++#endif
+ static uint64_t g_sdd_panel_gen;
+ 
+ static bool sdd_russian(void) { return ps4_host_choose_language() == 8; }
+@@ -495,6 +505,37 @@ static NSString *sdd_system_text(const SddSpec *s, bool *yesno, bool *show_cance
+ #undef M
+ }
+ 
++// The player's answer to the alert opened as generation `gen`.
++static void sdd_alert_answered(uint64_t gen, OrbisSaveDataDialogMode mode, bool first, bool cancel, int sel) {
++    pthread_mutex_lock(&g_sdd_mutex);
++    if (gen == g_sdd_generation && g_sdd_status == ORBIS_COMMON_DIALOG_STATUS_RUNNING) {
++        if (mode == ORBIS_SAVE_DATA_DIALOG_MODE_LIST) {
++            if (first && sel >= 0)
++                sdd_finish_locked(ORBIS_COMMON_DIALOG_RESULT_OK, SDD_BUTTON_INVALID, sel);
++            else
++                sdd_finish_locked(ORBIS_COMMON_DIALOG_RESULT_USER_CANCELED, SDD_BUTTON_INVALID, -1);
++        } else {
++            sdd_answer_locked(first, cancel);
++        }
++    }
++    pthread_mutex_unlock(&g_sdd_mutex);
++}
++
++#if !TARGET_OS_OSX
++// The parts of NSAlert that sdd_show_ui_main fills in.
++@interface SddAlert : NSObject
++@property(nonatomic, copy) NSString *messageText, *informativeText;
++@property(nonatomic) NSMutableArray<NSString *> *buttons;
++- (void)addButtonWithTitle:(NSString *)title;
++@end
++@implementation SddAlert
++- (void)addButtonWithTitle:(NSString *)title {
++    if (!self.buttons) self.buttons = [NSMutableArray array];
++    [self.buttons addObject:title];
++}
++@end
++#endif
++
+ // Runs the modal alert for the dialog opened as generation `gen` (main thread).
+ static void sdd_show_ui_main(uint64_t gen) {
+     @autoreleasepool {
+@@ -517,11 +558,16 @@ static void sdd_show_ui_main(uint64_t gen) {
+         NSString *msg = sdd_ns(g_sdd_spec.msg);
+         pthread_mutex_unlock(&g_sdd_mutex);
+ 
++#if TARGET_OS_OSX
+         [NSApplication sharedApplication];
+         [NSApp activateIgnoringOtherApps:YES];
+         NSAlert *alert = [[NSAlert alloc] init];
+         alert.alertStyle = NSAlertStyleInformational;
+         NSPopUpButton *popup = nil;
++#else
++        SddAlert *alert = [SddAlert new];
++        bool choose = false;
++#endif
+         bool has_second = false, second_is_cancel = false;
+         NSString *info = first_save >= 0 ? labels[first_save] : (entry_count > 0 ? labels[0] : nil);
+ 
+@@ -536,6 +582,7 @@ static void sdd_show_ui_main(uint64_t gen) {
+                 break;
+             }
+             alert.informativeText = TR("Choose saved data:", "Выберите сохранение:");
++#if TARGET_OS_OSX
+             popup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(0, 0, 680, 28) pullsDown:NO];
+             for (int i = 0; i < entry_count; i++) {
+                 // Through the menu, so identical labels are kept as separate items.
+@@ -543,6 +590,9 @@ static void sdd_show_ui_main(uint64_t gen) {
+             }
+             [popup selectItemAtIndex:focus];
+             alert.accessoryView = popup;
++#else
++            choose = true;
++#endif
+             [alert addButtonWithTitle:type == ORBIS_SAVE_DATA_DIALOG_TYPE_LOAD ? TR("Load", "Загрузить")
+                                      : type == ORBIS_SAVE_DATA_DIALOG_TYPE_DELETE ? TR("Delete", "Удалить")
+                                      : TR("Save", "Сохранить")];
+@@ -592,25 +642,32 @@ static void sdd_show_ui_main(uint64_t gen) {
+             break;
+         }
+ 
++#if TARGET_OS_OSX
+         g_sdd_alert = alert;
+         NSModalResponse resp = [alert runModal];
+         g_sdd_alert = nil;
+         NSInteger sel = popup ? popup.indexOfSelectedItem : -1;
+-
+-        pthread_mutex_lock(&g_sdd_mutex);
+-        if (gen == g_sdd_generation && g_sdd_status == ORBIS_COMMON_DIALOG_STATUS_RUNNING) {
+-            bool first = resp == NSAlertFirstButtonReturn;
+-            bool cancel = !first && (resp == NSModalResponseAbort || second_is_cancel || !has_second);
+-            if (mode == ORBIS_SAVE_DATA_DIALOG_MODE_LIST) {
+-                if (first && sel >= 0)
+-                    sdd_finish_locked(ORBIS_COMMON_DIALOG_RESULT_OK, SDD_BUTTON_INVALID, (int)sel);
+-                else
+-                    sdd_finish_locked(ORBIS_COMMON_DIALOG_RESULT_USER_CANCELED, SDD_BUTTON_INVALID, -1);
+-            } else {
+-                sdd_answer_locked(first, cancel);
+-            }
+-        }
+-        pthread_mutex_unlock(&g_sdd_mutex);
++        const bool first = resp == NSAlertFirstButtonReturn;
++        sdd_alert_answered(gen, mode, first, !first && (resp == NSModalResponseAbort || second_is_cancel || !has_second),
++                           (int)sel);
++#else
++        [g_sdd_card close]; // one the game left open
++        IosCard *card = [[IosCard alloc] initWithTitle:alert.messageText];
++        g_sdd_card = card;
++        if (alert.informativeText.length) [card addText:alert.informativeText];
++        if (choose) [card addChoice:labels selected:focus];
++        void (^answer)(bool, bool) = ^(bool first, bool cancel) {
++            const int sel = (int)g_sdd_card.choice;
++            [g_sdd_card close];
++            g_sdd_card = nil;
++            sdd_alert_answered(gen, mode, first, cancel, sel);
++        };
++        const bool cancels = second_is_cancel;
++        // On the Mac the first button is the one at the right.
++        if (has_second) [card addButton:alert.buttons[1] primary:NO enabled:YES action:^{ answer(false, cancels); }];
++        [card addButton:alert.buttons[0] primary:YES enabled:YES action:^{ answer(true, false); }];
++        [card show];
++#endif
+     }
+ }
+ 
+@@ -630,6 +687,7 @@ static NSString *sdd_progress_text(const SddSpec *s) {
+     }
+ }
+ 
++#if TARGET_OS_OSX
+ static NSTextField *sdd_label(NSString *text, CGFloat size, bool bold) {
+     NSTextField *l = [NSTextField wrappingLabelWithString:text];
+     l.font = bold ? [NSFont boldSystemFontOfSize:size] : [NSFont systemFontOfSize:size];
+@@ -638,6 +696,8 @@ static NSTextField *sdd_label(NSString *text, CGFloat size, bool bold) {
+     return l;
+ }
+ 
++#endif
++
+ // Shows the panel of a dialog that stays up until the game closes it, opened as generation
+ // `gen` (main thread).
+ static void sdd_show_panel_main(uint64_t gen) {
+@@ -658,6 +718,7 @@ static void sdd_show_panel_main(uint64_t gen) {
+         const uint32_t progress = g_sdd_spec.progress;
+         pthread_mutex_unlock(&g_sdd_mutex);
+ 
++#if TARGET_OS_OSX
+         if (g_sdd_panel) [g_sdd_panel orderOut:nil];
+         [NSApplication sharedApplication];
+         NSPanel *panel = [[NSPanel alloc] initWithContentRect:NSMakeRect(0, 0, 480, 120)
+@@ -690,23 +751,42 @@ static void sdd_show_panel_main(uint64_t gen) {
+         [panel orderFrontRegardless];
+         g_sdd_panel = panel;
+         g_sdd_panel_bar = bar;
++#else
++        [g_sdd_card close]; // one the game left open
++        g_sdd_card = [[IosCard alloc] initWithTitle:TR("Saved Data", "Сохраненные данные")];
++        if (info) [g_sdd_card addText:info size:12 bold:NO color:UIColor.secondaryLabelColor];
++        if (text.length) [g_sdd_card addText:text size:15 bold:YES color:UIColor.whiteColor];
++        g_sdd_panel_bar = with_bar ? [g_sdd_card addProgress:progress] : nil;
++        [g_sdd_card show];
++#endif
+         g_sdd_panel_gen = gen;
+     }
+ }
+ 
+ // Moves the bar of the panel opened as generation `gen` (main thread).
+ static void sdd_update_panel_main(uint64_t gen, uint32_t progress) {
+-    if (g_sdd_panel_bar && g_sdd_panel_gen == gen) g_sdd_panel_bar.doubleValue = progress > 100 ? 100 : progress;
++    if (!g_sdd_panel_bar || g_sdd_panel_gen != gen) return;
++#if TARGET_OS_OSX
++    g_sdd_panel_bar.doubleValue = progress > 100 ? 100 : progress;
++#else
++    ios_progress_set(g_sdd_panel_bar, progress);
++#endif
+ }
+ 
+ // Dismisses an alert or panel left open by a dialog that the game closed (main thread).
+ static void sdd_dismiss_ui_main(void) {
++#if TARGET_OS_OSX
+     if (g_sdd_alert) [NSApp abortModal];
+     if (g_sdd_panel) {
+         [g_sdd_panel orderOut:nil];
+         g_sdd_panel = nil;
+         g_sdd_panel_bar = nil;
+     }
++#else
++    [g_sdd_card close];
++    g_sdd_card = nil;
++    g_sdd_panel_bar = nil;
++#endif
+ }
+ 
+ //----------------------------------------------------------------------------
+diff --git a/pkg/runtime/modules/libSceSystemService/ps4_settings.m b/pkg/runtime/modules/libSceSystemService/ps4_settings.m
+index 260ec80..e1de875 100644
+--- a/pkg/runtime/modules/libSceSystemService/ps4_settings.m
++++ b/pkg/runtime/modules/libSceSystemService/ps4_settings.m
+@@ -19,7 +19,12 @@
+ // for a new profile: e.g. The Last of Us Remastered stores its text/subtitle/speech language
+ // in its profile save, so once a save exists, the in-game Options menu changes the language.
+ 
++#include <TargetConditionals.h>
++#if TARGET_OS_OSX
+ #import <Cocoa/Cocoa.h>
++#else
++#import <Foundation/Foundation.h>
++#endif
+ #include <stdatomic.h>
+ #include <stdbool.h>
+ #include <stdio.h>
+@@ -126,6 +131,7 @@ static bool save_settings(const Ps4SettingsFile *s) {
+     return false;
+ }
+ 
++#if TARGET_OS_OSX
+ static NSAlert *notice(Ps4SettingsText id) {
+     NSAlert *alert = [[NSAlert alloc] init];
+     alert.messageText = text(id);
+@@ -245,6 +251,8 @@ static void show_startup_dialog(Ps4SettingsFile *s) {
+     }
+ }
+ 
++#endif // TARGET_OS_OSX
++
+ void ps4_host_settings_init(void) {
+     if (g_settings_ready) return;
+     char dir[1500], key[256], base[256];
+@@ -273,6 +281,7 @@ void ps4_host_settings_init(void) {
+     atomic_store(&g_hud, g_locked.hud && strcmp(getenv("MTL_HUD_ENABLED"), "0") != 0);
+     atomic_store(&g_vibration, g_locked.vibration && strcmp(getenv("PS4_VIBRATION"), "0") != 0);
+ 
++#if TARGET_OS_OSX
+     const bool option_held = ([NSEvent modifierFlags] & NSEventModifierFlagOption) != 0;
+     if ((!stored || option_held) && ps4_host_settings_available() && !getenv("PS4_LANG")) {
+         if ([NSThread isMainThread]) {
+@@ -283,6 +292,9 @@ void ps4_host_settings_init(void) {
+             s = bs;
+         }
+     }
++#else
++    (void)stored; // the app's Settings screen passes the player's choices in the environment
++#endif
+     g_stored = s;
+     if (!g_locked.lang) g_lang = s.lang;
+     if (!g_locked.pro) g_pro = s.pro;
+@@ -297,6 +309,7 @@ void ps4_host_settings_init(void) {
+             atomic_load(&g_vibration) ? "on" : "off");
+ }
+ 
++#if TARGET_OS_OSX
+ bool ps4_host_settings_available(void) { return getenv("PS4_NO_DIALOGS") == NULL; }
+ 
+ static void begin_sheet(NSAlert *alert, NSWindow *window, void (^done)(NSModalResponse)) {
+@@ -369,6 +382,15 @@ void ps4_host_settings_show(void *ns_window, void (*closed)(void)) {
+     });
+ }
+ 
++#else
++// On iOS the settings are in the app's own Settings screen, before the game starts.
++bool ps4_host_settings_available(void) { return false; }
++void ps4_host_settings_show(void *window, void (*closed)(void)) {
++    (void)window;
++    closed();
++}
++#endif
++
+ int ps4_host_choose_language(void) {
+     ps4_host_settings_init();
+     return g_lang;
+diff --git a/pkg/runtime/modules/libSceVideoOut/ps4_metal_screen.h b/pkg/runtime/modules/libSceVideoOut/ps4_metal_screen.h
+index 95dc127..1a4c668 100644
+--- a/pkg/runtime/modules/libSceVideoOut/ps4_metal_screen.h
++++ b/pkg/runtime/modules/libSceVideoOut/ps4_metal_screen.h
+@@ -108,7 +108,7 @@ void ps4_metal_screen_set_texture_hooks(void (*created)(void *ctx, void *tex), v
+ void *ps4_metal_screen_get_command_queue(void);
+ void *ps4_metal_screen_get_layer(void);
+ void *ps4_metal_screen_get_texture(void);
+-// The game window (NSWindow *), or NULL before the screen exists. Main thread only; does not
++// The game window (NSWindow *; on iOS the UIView * with the game picture), or NULL before the screen exists. Main thread only; does not
+ // create the screen.
+ void *ps4_metal_screen_get_window(void);
+ void ps4_metal_screen_destroy(void);
+diff --git a/pkg/runtime/modules/libSceVideoOut/ps4_metal_screen.m b/pkg/runtime/modules/libSceVideoOut/ps4_metal_screen.m
+index f26f278..8e740b2 100644
+--- a/pkg/runtime/modules/libSceVideoOut/ps4_metal_screen.m
++++ b/pkg/runtime/modules/libSceVideoOut/ps4_metal_screen.m
+@@ -1,5 +1,11 @@
+ #include <stdatomic.h>
++#include <TargetConditionals.h>
++#if TARGET_OS_OSX
+ #import <Cocoa/Cocoa.h>
++#else
++#import <UIKit/UIKit.h>
++#include "ios_screen.h"
++#endif
+ #import <Metal/Metal.h>
+ #import <QuartzCore/CAMetalLayer.h>
+ #import <ImageIO/ImageIO.h>
+@@ -23,6 +29,7 @@
+ #include "recomp_runtime.h"
+ #include "ps4_settings_text.h"
+ 
++#if TARGET_OS_OSX
+ static void metal_screen_open_settings(void);
+ static void metal_screen_pad_focus_lost(void);
+ 
+@@ -103,6 +110,40 @@ static void window_place_check(void) {
+             f.size.width, f.size.height, g_window_want.origin.x, g_window_want.origin.y);
+     [g_window setFrame:g_window_want display:YES];
+ }
++#else // iOS
++
++// The game picture: the first subview of the host view (ios_screen.h), under the touch controls.
++@interface PS4MetalView : UIView
++@end
++
++@implementation PS4MetalView
+++ (Class)layerClass { return CAMetalLayer.class; }
++@end
++
++static UIView *g_host = nil; // main thread
++
++static UIWindow *key_window(void) {
++    UIWindow *any = nil;
++    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
++        if (![scene isKindOfClass:UIWindowScene.class]) continue;
++        for (UIWindow *w in ((UIWindowScene *)scene).windows) {
++            if (w.isKeyWindow) return w;
++            if (!any) any = w;
++        }
++    }
++    return any;
++}
++
++void ios_screen_set_host(UIView *host) { g_host = host; }
++
++UIView *ios_screen_overlay_host(void) {
++    if (g_host) return g_host;
++    UIWindow *w = key_window();
++    return w.rootViewController.view ?: w;
++}
++
++#endif
++
+ static PS4MetalView *g_view = nil;
+ static CAMetalLayer *g_metalLayer = nil;
+ static id<MTLDevice> g_device = nil;
+@@ -124,6 +165,10 @@ static void run_on_main(dispatch_block_t block) {
+ 
+ static void metal_screen_pump_events_main(void);
+ 
++#if !TARGET_OS_OSX
++// UIApplicationMain runs the app's main loop already: nothing to do, and the caller goes on.
++void ps4_host_run_main_loop(void) {}
++#else
+ void ps4_host_run_main_loop(void) {
+     @autoreleasepool {
+         [NSApplication sharedApplication];
+@@ -153,6 +198,7 @@ void ps4_host_run_main_loop(void) {
+         CFRunLoopRun();
+     }
+ }
++#endif
+ 
+ static int metal_screen_init_main(int width, int height, const char *title);
+ 
+@@ -173,8 +219,10 @@ static int metal_screen_init_main(int width, int height, const char *title) {
+     g_height = height;
+ 
+     @autoreleasepool {
++#if TARGET_OS_OSX
+         [NSApplication sharedApplication];
+         [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
++#endif
+ 
+         // Opt out of App Nap and timer coalescing for the life of the process;
+         // the game's frame deadlines are far shorter than the coalescing slack.
+@@ -187,6 +235,7 @@ static int metal_screen_init_main(int width, int height, const char *title) {
+                                   reason:@"game"];
+         }
+ 
++#if TARGET_OS_OSX
+         if (!g_screenDelegate) {
+             g_screenDelegate = [[PS4ScreenDelegate alloc] init];
+         }
+@@ -228,6 +277,7 @@ static int metal_screen_init_main(int width, int height, const char *title) {
+         [appMenu addItem:closeMenuItem];
+ 
+         [appMenuItem setSubmenu:appMenu];
++#endif
+ 
+         g_device = MTLCreateSystemDefaultDevice();
+         if (!g_device) {
+@@ -237,6 +287,7 @@ static int metal_screen_init_main(int width, int height, const char *title) {
+ 
+         g_commandQueue = [g_device newCommandQueue];
+ 
++#if TARGET_OS_OSX
+         NSRect frame = NSMakeRect(100, 100, g_width / 1.5, g_height / 1.5);
+         NSUInteger styleMask = NSWindowStyleMaskTitled |
+                                NSWindowStyleMaskClosable |
+@@ -287,11 +338,31 @@ static int metal_screen_init_main(int width, int height, const char *title) {
+         [g_view setWantsLayer:YES];
+ 
+         g_metalLayer = [CAMetalLayer layer];
++#else
++        (void)title;
++        UIView *host = ios_screen_overlay_host();
++        if (!host) {
++            fprintf(stderr, "[metal-screen] no view to show the game in\n");
++            return -1;
++        }
++        g_view = [[PS4MetalView alloc] initWithFrame:host.bounds];
++        g_view.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
++        g_view.contentScaleFactor = host.window ? host.window.screen.nativeScale : UIScreen.mainScreen.nativeScale;
++        g_view.opaque = YES;
++        [host insertSubview:g_view atIndex:0];
++        UIApplication.sharedApplication.idleTimerDisabled = YES; // no dimming during a cutscene
++
++        g_metalLayer = (CAMetalLayer *)g_view.layer;
++#endif
+         g_metalLayer.device = g_device;
+         g_metalLayer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+         g_metalLayer.framebufferOnly = YES;
+         g_metalLayer.contentsGravity = kCAGravityResizeAspect;
++#if TARGET_OS_OSX
+         g_metalLayer.backgroundColor = NSColor.blackColor.CGColor;
++#else
++        g_metalLayer.backgroundColor = UIColor.blackColor.CGColor;
++#endif
+         // The frame holds sRGB values; the tag declares that, so macOS colour-matches the layer to
+         // the panel (P3 on Mac displays). Untagged, the values go to the panel unmatched. The
+         // on-screen effect is expected, not measured: window captures (screencapture) come out the
+@@ -309,6 +380,7 @@ static int metal_screen_init_main(int width, int height, const char *title) {
+         // for its refresh, one being filled) and vsync; the presenter thread is the only GPU-path
+         // caller of nextDrawable, so waiting for one never stalls the renderer.
+         g_metalLayer.maximumDrawableCount = 3;
++#if TARGET_OS_OSX // always on in iOS
+         g_metalLayer.displaySyncEnabled = YES;
+ 
+         [g_view setLayer:g_metalLayer];
+@@ -337,6 +409,7 @@ static int metal_screen_init_main(int width, int height, const char *title) {
+                 window_place_check();
+             });
+         }
++#endif
+ 
+         // Create the backing 2D screen texture
+         MTLTextureDescriptor *texDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+@@ -729,8 +802,13 @@ static void upscale_init(void) {
+ }
+ 
+ static uint64_t query_backing_main(void) {
++#if TARGET_OS_OSX
+     NSRect b = g_view ? [g_view bounds] : NSMakeRect(0, 0, g_width, g_height);
+     const CGFloat scale = g_window ? [g_window backingScaleFactor] : 1.0;
++#else
++    const CGRect b = g_view ? g_view.bounds : CGRectMake(0, 0, g_width, g_height);
++    const CGFloat scale = g_view ? g_view.contentScaleFactor : 1.0;
++#endif
+     const uint64_t w = (uint64_t)llround(b.size.width * scale), h = (uint64_t)llround(b.size.height * scale);
+     return (w ? w : 1) | ((h ? h : 1) << 32);
+ }
+@@ -1001,6 +1079,7 @@ static id<MTLTexture> hud_texture(NSUInteger target_h) {
+     }
+     CGContextSetRGBFillColor(ctx, 0, 0, 0, 1);
+     CGContextFillRect(ctx, CGRectMake(0, 0, w, h));
++#if TARGET_OS_OSX
+     NSGraphicsContext *gc = [NSGraphicsContext graphicsContextWithCGContext:ctx flipped:NO];
+     [NSGraphicsContext saveGraphicsState];
+     [NSGraphicsContext setCurrentContext:gc];
+@@ -1011,6 +1090,18 @@ static id<MTLTexture> hud_texture(NSUInteger target_h) {
+     NSString *str = [NSString stringWithUTF8String:g_hud.text];
+     [str drawInRect:NSMakeRect(font_px * 0.5, 0, w - font_px, h - font_px * 0.3) withAttributes:attrs];
+     [NSGraphicsContext restoreGraphicsState];
++#else
++    CGContextTranslateCTM(ctx, 0, h); // UIKit draws text from the top down
++    CGContextScaleCTM(ctx, 1, -1);
++    UIGraphicsPushContext(ctx);
++    [[NSString stringWithUTF8String:g_hud.text]
++            drawInRect:CGRectMake(font_px * 0.5, font_px * 0.3, w - font_px, h - font_px * 0.3)
++        withAttributes:@{
++            NSFontAttributeName : [UIFont monospacedDigitSystemFontOfSize:(CGFloat)font_px weight:UIFontWeightSemibold],
++            NSForegroundColorAttributeName : [UIColor colorWithRed:0.55 green:1.0 blue:0.45 alpha:1.0],
++        }];
++    UIGraphicsPopContext();
++#endif
+     CGContextFlush(ctx);
+     [tex replaceRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0 withBytes:pixels bytesPerRow:stride];
+     CGContextRelease(ctx);
+@@ -1206,11 +1297,19 @@ void ps4_metal_screen_set_guest_flip_mode(int flip_mode) {
+ 
+ // Main thread: the refresh of the window's screen, into g_pr.
+ static void query_display_main(void) {
++#if TARGET_OS_OSX
+     NSScreen *scr = g_window.screen ? g_window.screen : [NSScreen mainScreen];
+     const NSInteger fps = scr ? scr.maximumFramesPerSecond : 0;
+     atomic_store(&g_pr.display_hz, fps > 0 ? (uint64_t)fps : 0);
+     // a fixed-rate screen has one refresh interval; an adaptive one accepts longer ones
+     atomic_store(&g_pr.display_variable, scr && scr.maximumRefreshInterval > scr.minimumRefreshInterval * 1.01);
++#else
++    UIScreen *scr = g_view.window.screen ?: UIScreen.mainScreen;
++    const NSInteger fps = scr.maximumFramesPerSecond;
++    atomic_store(&g_pr.display_hz, fps > 0 ? (uint64_t)fps : 0);
++    // ProMotion iPhones report 120. Above 60 Hz needs CADisableMinimumFrameDurationOnPhone.
++    atomic_store(&g_pr.display_variable, fps > 60);
++#endif
+ }
+ 
+ static double pace_vblank(void);
+@@ -1392,10 +1491,12 @@ static void title_stats_frame(void) {
+     const bool ready = ps4_title_stats_present(&stats, CACurrentMediaTime(), text, sizeof(text));
+     pthread_mutex_unlock(&lock);
+     if (!ready) return;
++#if TARGET_OS_OSX // an iOS view has no title
+     NSString *suffix = @(text);
+     dispatch_async(dispatch_get_main_queue(), ^{
+         if (g_window && g_window_title) [g_window setTitle:[NSString stringWithFormat:@"%@  -  %@", suffix, g_window_title]]; // the numbers first: a small window cuts the end
+     });
++#endif
+ }
+ 
+ static void presented_one(void) {
+@@ -1962,6 +2063,7 @@ void ps4_metal_screen_pump_events(void) {
+     });
+ }
+ 
++#if TARGET_OS_OSX
+ // Hides the cursor and stops it from following the mouse, so motion arrives only as relative
+ // deltas inside the game window (shadPS4 enables SDL relative mouse mode in sceMouseInit).
+ static bool metal_screen_capture_pointer(bool center) {
+@@ -2212,6 +2314,11 @@ static void metal_screen_pump_events_main(void) {
+         }
+     }
+ }
++#else
++// UIKit delivers events by itself: the touch controls write to touch_input.h, and ps4_pad.m reads
++// the controllers.
++static void metal_screen_pump_events_main(void) {}
++#endif
+ 
+ void *ps4_metal_screen_get_device(void) {
+     if (!g_inited) ps4_metal_screen_init(1920, 1080, "PS4Recomp - Native Metal Display");
+@@ -2229,7 +2336,11 @@ void *ps4_metal_screen_get_layer(void) {
+ }
+ 
+ void *ps4_metal_screen_get_window(void) {
++#if TARGET_OS_OSX
+     return (__bridge void *)g_window;
++#else
++    return (__bridge void *)g_view;
++#endif
+ }
+ 
+ void *ps4_metal_screen_get_texture(void) {
+@@ -2245,6 +2356,7 @@ void ps4_metal_screen_destroy(void) {
+         ps4_pq_stop(&g_pr.q);
+     }
+     @autoreleasepool {
++#if TARGET_OS_OSX
+         if (g_window) {
+             NSWindow *w = g_window;
+             run_on_main(^{
+@@ -2253,6 +2365,13 @@ void ps4_metal_screen_destroy(void) {
+                 [w close];
+             });
+         }
++#else
++        run_on_main(^{
++            [g_view removeFromSuperview];
++            g_view = nil;
++            UIApplication.sharedApplication.idleTimerDisabled = NO;
++        });
++#endif
+         g_screenTexture = nil;
+         g_commandQueue = nil;
+         g_metalLayer = nil;
+@@ -2265,12 +2384,20 @@ void ps4_metal_screen_destroy(void) {
+ // the window's close button and Cmd+Q / the app menu's Quit.
+ void ps4_metal_screen_request_close(void) {
+     dispatch_async(dispatch_get_main_queue(), ^{
++#if TARGET_OS_OSX
+         if (g_window) [g_window performClose:nil];
++#else
++        ps4_host_quit_user(0);
++#endif
+     });
+ }
+ 
+ void ps4_metal_screen_request_terminate(void) {
+     dispatch_async(dispatch_get_main_queue(), ^{
++#if TARGET_OS_OSX
+         [NSApp terminate:nil];
++#else
++        ps4_host_quit_user(0);
++#endif
+     });
+ }

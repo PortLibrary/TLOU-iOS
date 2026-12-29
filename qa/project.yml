@@ -1,0 +1,44 @@
+name: FolderFlow
+options:
+  deploymentTarget:
+    iOS: "18.0"
+targets:
+  TLOU:
+    platform: iOS
+    type: application
+    sources:
+      - path: ../app
+        excludes: [out, tests, icon, runtime, build.sh, App.entitlements, Info.plist]
+      - path: ../app/runtime/player.mm
+      - path: ../app/icon
+        includes: ["AppIcon*.png"]
+    settings:
+      base:
+        INFOPLIST_FILE: ../app/Info.plist
+        PRODUCT_BUNDLE_IDENTIFIER: com.portlibrary.tlou
+        CLANG_CXX_LANGUAGE_STANDARD: "c++20"
+        OTHER_CPLUSPLUSFLAGS: "$(inherited) -Wno-vla-extension"
+        OTHER_LDFLAGS: "$(inherited) -framework UIKit -framework Foundation -framework Metal -framework CoreGraphics -framework QuartzCore -framework GameController -framework UniformTypeIdentifiers"
+  FolderFlowTests:
+    platform: iOS
+    type: bundle.unit-test
+    sources: [FolderFlowTests.mm]
+    dependencies:
+      - target: TLOU
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        OTHER_LDFLAGS: "$(inherited) -framework CoreGraphics -framework UIKit -framework QuartzCore"
+        PRODUCT_BUNDLE_IDENTIFIER: com.portlibrary.tlou.test.folderflow
+        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/TLOU.app/TLOU"
+        BUNDLE_LOADER: "$(TEST_HOST)"
+        CLANG_CXX_LANGUAGE_STANDARD: "c++20"
+schemes:
+  FolderFlow:
+    build:
+      targets:
+        TLOU: all
+        FolderFlowTests: [test]
+    test:
+      targets:
+        - FolderFlowTests
