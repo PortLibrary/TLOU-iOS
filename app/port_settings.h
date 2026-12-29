@@ -5,7 +5,14 @@
 namespace port_settings {
 // Hands the saved options to the engine through its environment variables. Call before it starts.
 void Apply();
+// What Apply handed over.
+bool ShowFPS();
+int FrameRate();  // the most frames a second the game may draw
 NSArray<UIView*>* GraphicsRows();
+// Graphics presets: 0 Low, 1 Balanced, 2 High; -1 when the options match none of them.
+int GraphicsPreset();
+void SetGraphicsPreset(int preset);
+int RecommendedPreset();  // from this device's memory
 NSArray<UIView*>* ControllerRows();
 // Touch controls. kTouchChanged is posted when one of these changes.
 extern NSString* const kTouchChanged;

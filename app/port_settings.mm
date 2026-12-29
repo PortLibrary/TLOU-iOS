@@ -24,7 +24,9 @@ struct Choice {
 struct Option {
   const char* title;
   const char* detail;
-  const char* variable;  // the engine's environment variable
+  // The engine's environment variables, separated by spaces. A choice has one value for each;
+  // "-" leaves that variable unset, which is the engine's own default.
+  const char* variable;
   std::span<const Choice> choices;
   int initial;
 };
@@ -33,13 +35,25 @@ constexpr Choice kMode[] = {{"PS4", "0"}, {"PS4 Pro", "1"}};
 constexpr Choice kUpscaling[] = {{"Off", "off"}, {"MetalFX", "metalfx"}};
 constexpr Choice kLanguage[] = {{"English", "1"}, {"Español", "20"}, {"Français", "22"}, {"Português", "17"}};
 constexpr Choice kSwitch[] = {{"Off", "0"}, {"On", "1"}};
+constexpr Choice kFrameRate[] = {{"30 FPS", "30"}, {"60 FPS", "60"}};
+constexpr Choice kFiltering[] = {{"Off", "1"}, {"4×", "4"}, {"Game", "-"}};
+constexpr Choice kMemory[] = {{"Save", "512 2500"}, {"Normal", "- -"}};
 
+constexpr const char* kFPS = "TLOU_FPS";  // drawn by the app
 constexpr Option kGraphics[] = {
+    {"Frame rate", "30 FPS halves the work each second and keeps the device cooler.", "PS4_FPS_LIMIT", kFrameRate, 1},
+    {"Upscaling", "MetalFX makes the picture sharper on the display. Off is lighter.", "PS4_UPSCALE", kUpscaling, 1},
+    {"Texture filtering", "Sharper floors and walls at an angle. Off is lighter.", "PS4_MAX_ANISO", kFiltering, 2},
+    {"Graphics memory", "Save keeps fewer textures loaded, for devices with little RAM.",
+     "PS4_GNM_TEX_CACHE_MB PS4_GNM_GPU_BUDGET_MB", kMemory, 1},
     {"Console mode", "PS4 Pro asks the game for a sharper picture and is much heavier.", "PS4_NEO_MODE", kMode, 0},
-    {"Upscaling", "MetalFX makes the picture sharper on the display.", "PS4_UPSCALE", kUpscaling, 1},
-    {"Performance HUD", "Frame rate, GPU time and memory.", "MTL_HUD_ENABLED", kSwitch, 0},
+    {"FPS counter", "A small frame rate in the corner.", kFPS, kSwitch, 0},
     {"Game language", "Used when your copy includes that language.", "PS4_LANG", kLanguage, 0},
 };
+// The first options of kGraphics, in order: the choice each preset takes. All use PS4 mode.
+constexpr int kPresetOptions = 5;
+constexpr const char* kPresetNames[] = {"Low", "Balanced", "High"};
+constexpr int kPresets[][kPresetOptions] = {{0, 0, 0, 0, 0}, {1, 0, 1, 0, 0}, {1, 1, 2, 1, 0}};
 constexpr Option kVibration = {"Vibration", "", "PS4_VIBRATION", kSwitch, 1};
 
 NSUserDefaults* Defaults() { return NSUserDefaults.standardUserDefaults; }
@@ -51,10 +65,20 @@ int Selected(const Option& option) {
       if ([stored isEqualToString:@(option.choices[i].value)]) return int(i);
     }
   }
+  // The large performance display of versions before 0.7.3.
+  if (option.variable == kFPS) return [Defaults() boolForKey:@"Port.MTL_HUD_ENABLED"] ? 1 : 0;
+  // Not chosen yet: the graphics options start at the preset for this device.
+  for (int i = 0; i < kPresetOptions; ++i) {
+    if (&option == &kGraphics[i]) return kPresets[RecommendedPreset()][i];
+  }
   return option.initial;
 }
 
-UIView* OptionRow(const Option& option) {
+void Store(const Option& option, size_t choice) {
+  if (choice < option.choices.size()) [Defaults() setObject:@(option.choices[choice].value) forKey:Key(option)];
+}
+
+UIView* OptionRow(const Option& option, void (^changed)(void) = nil, UISegmentedControl** made = nullptr) {
   const Option* saved = &option;
   if (option.choices.data() == kSwitch) {
     UISwitch* toggle = [UISwitch new];
@@ -70,10 +94,10 @@ UIView* OptionRow(const Option& option) {
   control.selectedSegmentIndex = Selected(option);
   [control addAction:[UIAction actionWithHandler:^(UIAction* action) {
     const NSInteger index = ((UISegmentedControl*)action.sender).selectedSegmentIndex;
-    if (index >= 0 && size_t(index) < saved->choices.size()) {
-      [Defaults() setObject:@(saved->choices[size_t(index)].value) forKey:Key(*saved)];
-    }
+    if (index >= 0) Store(*saved, size_t(index));
+    if (changed) changed();
   }] forControlEvents:UIControlEventValueChanged];
+  if (made) *made = control;
   return Row(@(option.title), @(option.detail), control);
 }
 
@@ -96,7 +120,22 @@ UIView* SliderRow(NSString* title, NSString* key, double value, float low, float
   return Row(title, nil, slider);
 }
 
-void Set(const Option& option) { setenv(option.variable, option.choices[size_t(Selected(option))].value, 1); }
+void Set(const Option& option) {
+  NSArray<NSString*>* names = [@(option.variable) componentsSeparatedByString:@" "];
+  NSArray<NSString*>* values = [@(option.choices[size_t(Selected(option))].value) componentsSeparatedByString:@" "];
+  for (NSUInteger i = 0; i < names.count && i < values.count; ++i) {
+    if ([values[i] isEqual:@"-"]) {
+      unsetenv(names[i].UTF8String);
+    } else {
+      setenv(names[i].UTF8String, values[i].UTF8String, 1);
+    }
+  }
+}
+
+int Env(const char* name, int initial) {
+  const char* value = getenv(name);
+  return value ? atoi(value) : initial;
+}
 
 }  // namespace
 
@@ -104,9 +143,33 @@ double TouchOpacity() { return Saved(kTouchOpacity, 0.9, 0.3, 1.0); }
 double TouchSize() { return Saved(kTouchSize, 1.0, 0.8, 1.15); }
 bool TapToAim() { return [Defaults() boolForKey:kTapToAim]; }
 
+int RecommendedPreset() {
+  // iOS reports a little less than the installed memory: 6 GB and less, 8 GB, 12 GB and more.
+  const double gb = double(NSProcessInfo.processInfo.physicalMemory) / double(1ull << 30);
+  return gb < 7 ? 0 : gb < 10 ? 1 : 2;
+}
+
+int GraphicsPreset() {
+  for (int preset = 0; preset < 3; ++preset) {
+    int same = 0;
+    while (same < kPresetOptions && Selected(kGraphics[same]) == kPresets[preset][same]) ++same;
+    if (same == kPresetOptions) return preset;
+  }
+  return -1;
+}
+
+void SetGraphicsPreset(int preset) {
+  if (preset < 0 || preset > 2) return;
+  for (int i = 0; i < kPresetOptions; ++i) Store(kGraphics[i], size_t(kPresets[preset][i]));
+}
+
+bool ShowFPS() { return Env(kFPS, 0) != 0; }
+int FrameRate() { return Env("PS4_FPS_LIMIT", 60); }
+
 void Apply() {
   for (const Option& option : kGraphics) Set(option);
   Set(kVibration);
+  setenv("MTL_HUD_ENABLED", "0", 1);  // the large display of Metal and of the engine
 }
 
 UIView* Row(NSString* title, NSString* detail, UIView* control) {
@@ -151,7 +214,27 @@ UIView* Note(NSString* text) {
 
 NSArray<UIView*>* GraphicsRows() {
   NSMutableArray<UIView*>* rows = [NSMutableArray array];
-  for (const Option& option : kGraphics) [rows addObject:OptionRow(option)];
+  UISegmentedControl* preset = [[UISegmentedControl alloc]
+      initWithItems:@[ @(kPresetNames[0]), @(kPresetNames[1]), @(kPresetNames[2]) ]];
+  preset.accessibilityIdentifier = @"graphics.preset";
+  preset.selectedSegmentIndex = GraphicsPreset();  // none is selected for a mix of your own
+  // Weak, as every control holds the block that updates the others.
+  NSPointerArray* controls = [NSPointerArray weakObjectsPointerArray];
+  __weak UISegmentedControl* weakPreset = preset;
+  [preset addAction:[UIAction actionWithHandler:^(UIAction* action) {
+    SetGraphicsPreset(int(((UISegmentedControl*)action.sender).selectedSegmentIndex));
+    for (NSUInteger i = 0; i < controls.count; ++i) {
+      ((__bridge UISegmentedControl*)[controls pointerAtIndex:i]).selectedSegmentIndex = Selected(kGraphics[i]);
+    }
+  }] forControlEvents:UIControlEventValueChanged];
+  [rows addObject:Row(@"Quality", [NSString stringWithFormat:@"Low is for older or hot devices. Suggested for this one: %s.",
+                                   kPresetNames[RecommendedPreset()]], preset)];
+  for (int i = 0; i < int(std::size(kGraphics)); ++i) {
+    UISegmentedControl* made = nil;
+    [rows addObject:OptionRow(kGraphics[i], ^{ weakPreset.selectedSegmentIndex = GraphicsPreset(); }, &made)];
+    if (i < kPresetOptions) [controls addPointer:(__bridge void*)made];
+  }
+  [rows addObject:Note(@"The game always draws at 1080p. Changes apply the next time you press PLAY.")];
   return rows;
 }
 

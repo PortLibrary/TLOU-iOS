@@ -24,6 +24,9 @@ if [[ "$K" = device ]]; then
     python3 runtime/guest.py "$TLOU_GUEST_DIR" "$kit" "$objects"
     runtime_flags+=("-DTLOU_GAME_ID=\"$TLOU_GAME_ID\"" -Xlinker -force_load -Xlinker "$objects/guest.a")
     cp "$TLOU_GUEST_DIR/guest_image.bin" "$A/"
+  else
+    xcrun --sdk iphoneos clang -target "$T" -isysroot "$sdkroot" -O2 -I"$kit/include" -c "$kit/host_symbols.c" -o "$objects/host_symbols.o"
+    runtime_flags+=("$objects/host_symbols.o" "$kit/lib/libtranslate.a" -lresolv)
   fi
 fi
 xcrun --sdk $SDK clang++ -target $T -isysroot "$(xcrun --sdk $SDK --show-sdk-path)" -std=c++20 -fobjc-arc -O2 -Wall -Wno-vla-extension \

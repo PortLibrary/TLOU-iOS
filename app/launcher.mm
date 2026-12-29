@@ -315,6 +315,12 @@ void OpenSite() {
 // MARK: - Settings
 
 @interface LauncherSettings : UIViewController
+@property(nonatomic) NSURL* folder;     // the game folder that was found, also one with a problem
+@property(nonatomic) NSURL* documents;
+@property(nonatomic) NSString* message;
+@property(nonatomic) BOOL folderReady;
+@property(nonatomic) BOOL hasEngine;  // this build can run games
+@property(nonatomic) NSInteger firstTab;
 @end
 
 @implementation LauncherSettings {
@@ -329,8 +335,8 @@ void OpenSite() {
   [super viewDidLoad];
   self.view.backgroundColor = Hex(0x11141B);
   self.view.tintColor = Lime();
-  _tabs = [[UISegmentedControl alloc] initWithItems:@[ @"Graphics", @"Controller", @"iPhone check", @"About" ]];
-  _tabs.selectedSegmentIndex = 0;
+  _tabs = [[UISegmentedControl alloc] initWithItems:@[ @"Graphics", Local(@"Game folder", @"Folder game"), @"Controller", @"iPhone check", @"About" ]];
+  _tabs.selectedSegmentIndex = _firstTab;
   [_tabs addTarget:self action:@selector(show) forControlEvents:UIControlEventValueChanged];
   UIButton* done = [LauncherButton buttonWithType:UIButtonTypeSystem];
   [done setTitle:@"Done" forState:UIControlStateNormal];
@@ -352,7 +358,7 @@ void OpenSite() {
   [NSLayoutConstraint activateConstraints:@[
     [_tabs.topAnchor constraintEqualToAnchor:safe.topAnchor constant:14],
     [_tabs.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:22],
-    [_tabs.widthAnchor constraintLessThanOrEqualToConstant:460],
+    [_tabs.widthAnchor constraintLessThanOrEqualToConstant:600],
     [done.leadingAnchor constraintGreaterThanOrEqualToAnchor:_tabs.trailingAnchor constant:16],
     [done.centerYAnchor constraintEqualToAnchor:_tabs.centerYAnchor],
     [done.heightAnchor constraintGreaterThanOrEqualToConstant:44],
@@ -373,6 +379,49 @@ void OpenSite() {
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(show) name:name object:nil];
   }
   [self show];
+}
+
+// MARK: Game folder
+
+- (UIView*)valueRow:(NSString*)name detail:(NSString*)detail value:(NSString*)text good:(BOOL)good {
+  UILabel* value = [UILabel new];
+  value.text = text;
+  value.font = [UIFont preferredFontForTextStyle:UIFontTextStyleSubheadline];
+  value.textColor = good ? Lime() : UIColor.systemOrangeColor;
+  UIView* row = port_settings::Row(name, detail, value);
+  value.accessibilityLabel = text;
+  return row;
+}
+
+// Which folder is loaded, what it holds, and what PLAY is waiting for.
+- (NSArray<UIView*>*)folderRows {
+  if (!_folder) {
+    return @[ port_settings::Row(Local(@"No game folder loaded", @"Belum ada folder game"),
+        Local(@"Tap Choose Game Folder on the first screen. Any folder that holds the game will do.",
+              @"Ketuk Pilih Folder Game di layar awal. Folder mana saja yang berisi game bisa dipilih."), nil) ];
+  }
+  NSArray<NSArray*>* files = GameFiles(_folder);
+  NSUInteger found = 0;
+  for (NSArray* file in files) found += [file[1] unsignedLongLongValue] > 0;
+  NSMutableArray<UIView*>* rows = [NSMutableArray array];
+  [rows addObject:[self valueRow:_folder.lastPathComponent detail:FolderPlace(_folder, _documents)
+      value:_folderReady ? Local(@"Loaded", @"Dimuat") : Local(@"Not loaded", @"Belum dimuat") good:_folderReady]];
+  [rows addObject:port_settings::Row(Local(@"Result", @"Hasil"), _message, nil)];
+  [rows addObject:[self valueRow:@"PLAY"
+      detail:!_hasEngine ? Local(@"This build has no game engine: it is for the simulator. A different folder does not change this.",
+                                 @"Versi ini tidak berisi mesin game: hanya untuk simulator. Mengganti folder tidak mengubah hal ini.")
+          : _folderReady ? nil : Local(@"Waiting for a complete game folder.", @"Menunggu folder game yang lengkap.")
+      value:_hasEngine && _folderReady ? Local(@"On", @"Aktif") : Local(@"Off", @"Tidak aktif") good:_hasEngine && _folderReady]];
+  [rows addObject:[self valueRow:Local(@"Files the game needs", @"File yang dibutuhkan game") detail:nil
+      value:[NSString stringWithFormat:Local(@"%lu of %lu found", @"%lu dari %lu ada"), (unsigned long)found, (unsigned long)files.count]
+      good:found == files.count]];
+  for (NSArray* file in files) {
+    const unsigned long long size = [file[1] unsignedLongLongValue];
+    [rows addObject:[self valueRow:file[0] detail:nil
+        value:size ? [NSByteCountFormatter stringFromByteCount:(long long)size countStyle:NSByteCountFormatterCountStyleFile]
+                   : Local(@"Missing", @"Tidak ada") good:size > 0]];
+  }
+  return rows;
 }
 
 // MARK: iPhone check
@@ -422,14 +471,14 @@ void OpenSite() {
       dispatch_sync(dispatch_get_main_queue(), ^{
         NSArray* result = @[ name, value, @(state) ];
         [self->_results addObject:result];
-        if (self->_tabs.selectedSegmentIndex == 2) {
+        if (self->_tabs.selectedSegmentIndex == 3) {
           [self->_rows addArrangedSubview:[self resultRow:result]];
         }
       });
     });
     dispatch_async(dispatch_get_main_queue(), ^{
       self->_checking = NO;
-      if (self->_tabs.selectedSegmentIndex == 2) {
+      if (self->_tabs.selectedSegmentIndex == 3) {
         [self show];
       }
     });
@@ -463,12 +512,14 @@ void OpenSite() {
   if (_tabs.selectedSegmentIndex == 0) {
     rows = port_settings::GraphicsRows();
   } else if (_tabs.selectedSegmentIndex == 1) {
+    rows = [self folderRows];
+  } else if (_tabs.selectedSegmentIndex == 2) {
     UIButton* open = [LauncherButton buttonWithType:UIButtonTypeSystem];
     [open setTitle:@"Open" forState:UIControlStateNormal];
     [open addTarget:self action:@selector(tryTouch) forControlEvents:UIControlEventTouchUpInside];
     rows = [@[ port_settings::Row(@"Touch controls", @"Try the buttons on the screen and move them where you like.", open) ]
         arrayByAddingObjectsFromArray:port_settings::ControllerRows()];
-  } else if (_tabs.selectedSegmentIndex == 2) {
+  } else if (_tabs.selectedSegmentIndex == 3) {
     rows = [self checkRows];
   } else {
     UIButton* visit = [LauncherButton buttonWithType:UIButtonTypeSystem];
@@ -477,8 +528,8 @@ void OpenSite() {
         forControlEvents:UIControlEventTouchUpInside];
     rows = @[
       port_settings::Row(@"PortLibrary.com", @"Download more iPhone and iPad ports.", visit),
-      port_settings::Note(Local(@"Choose the whole game folder. It must contain eboot.bin, data.psarc and the build, sce_module and sce_sys folders. The launcher imports it once and finds it automatically next time.",
-                                @"Pilih satu folder game lengkap. Di dalamnya harus ada eboot.bin, data.psarc serta folder build, sce_module dan sce_sys. Launcher akan mengingat folder yang diimpor.")),
+      port_settings::Note(Local(@"Choose any folder that holds the game. The launcher finds eboot.bin, data.psarc and the build, sce_module and sce_sys folders by itself, uses them where they are without copying, and remembers the folder.",
+                                @"Pilih folder mana saja yang berisi game. Launcher mencari sendiri eboot.bin, data.psarc serta folder build, sce_module dan sce_sys, memakainya langsung tanpa menyalin, lalu mengingat foldernya.")),
       port_settings::Note(@"Work in progress. Built on PS4Recomp and its TLOU-Remastered-Mac fork, with code from shadPS4 (GPL-2.0)."),
       port_settings::Note(@"Not affiliated with or endorsed by Sony Interactive Entertainment or Naughty Dog. All names belong to their owners."),
     ];
@@ -505,8 +556,9 @@ void OpenSite() {
   UIView* _footer;
   UILabel* _fileName;
   UILabel* _status;
+  UIButton* _details;
+  GameCheck _check;
   UIView* _dot;
-  UIProgressView* _progress;
   UIButton* _play;
   UIStackView* _actions;
   UIButton* _load;
@@ -589,34 +641,37 @@ void OpenSite() {
   _status.font = [UIFont preferredFontForTextStyle:UIFontTextStyleSubheadline];
   _status.textColor = Muted();
   _status.numberOfLines = 3;
-  UIStackView* description = [[UIStackView alloc] initWithArrangedSubviews:@[ _fileName, _status ]];
+  _details = [LauncherButton buttonWithType:UIButtonTypeSystem];
+  _details.accessibilityIdentifier = @"game.details";
+  [_details setTitle:Local(@"Folder details", @"Rincian folder") forState:UIControlStateNormal];
+  _details.titleLabel.font = [UIFont systemFontOfSize:14 weight:UIFontWeightSemibold];
+  _details.tintColor = Lime();
+  _details.hidden = YES;
+  [_details addTarget:self action:@selector(openFolderDetails) forControlEvents:UIControlEventTouchUpInside];
+  UIStackView* description = [[UIStackView alloc] initWithArrangedSubviews:@[ _fileName, _status, _details ]];
+  description.alignment = UIStackViewAlignmentLeading;
   description.axis = UILayoutConstraintAxisVertical;
   description.spacing = 3;
   UIStackView* status = [[UIStackView alloc] initWithArrangedSubviews:@[ _dot, description ]];
   status.spacing = 9;
   status.alignment = UIStackViewAlignmentCenter;
-  _progress = [[UIProgressView alloc] initWithProgressViewStyle:UIProgressViewStyleDefault];
-  _progress.progressTintColor = Lime();
-  _progress.trackTintColor = Hex(0x1C2230);
-  _progress.hidden = YES;
 
   _play = [self button:@"PLAY" icon:@"play.fill" action:@selector(play)];
   _play.accessibilityIdentifier = @"game.play";
   _load = [self button:Local(@"Choose Game Folder", @"Pilih Folder Game") icon:@"folder.fill" action:@selector(load)];
   _load.accessibilityIdentifier = @"game.folder";
-  _load.accessibilityHint = Local(@"Select the folder containing eboot.bin and data.psarc.", @"Pilih folder yang berisi eboot.bin dan data.psarc.");
+  _load.accessibilityHint = Local(@"Any folder that holds the game will do.", @"Folder mana saja yang berisi game bisa dipilih.");
   _settings = [self button:Local(@"Settings", @"Pengaturan") icon:@"slider.horizontal.3" action:@selector(openSettings)];
   UIStackView* actions = [[UIStackView alloc] initWithArrangedSubviews:@[ _load, _play, _settings ]];
   _actions = actions;
   actions.spacing = 10;
 
-  _column = [[UIStackView alloc] initWithArrangedSubviews:@[ brand, title, status, _progress, actions ]];
+  _column = [[UIStackView alloc] initWithArrangedSubviews:@[ brand, title, status, actions ]];
   _column.axis = UILayoutConstraintAxisVertical;
   _column.alignment = UIStackViewAlignmentLeading;
   _column.spacing = 10;
   [_column setCustomSpacing:4 afterView:title];
   [_column setCustomSpacing:22 afterView:status];
-  [_column setCustomSpacing:22 afterView:_progress];
 
   UIButton* more = [UIButton buttonWithType:UIButtonTypeSystem];
   [more setTitle:@"Download more ports at PortLibrary.com" forState:UIControlStateNormal];
@@ -659,7 +714,6 @@ void OpenSite() {
     [_mark.heightAnchor constraintEqualToConstant:26],
     [_dot.widthAnchor constraintEqualToConstant:8],
     [_dot.heightAnchor constraintEqualToConstant:8],
-    [_progress.widthAnchor constraintEqualToConstant:360],
     [_column.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:28],
     [_column.centerYAnchor constraintEqualToAnchor:safe.centerYAnchor constant:-14],
     [_footer.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:28],
@@ -792,15 +846,17 @@ void OpenSite() {
 
 - (void)showStatus:(NSString*)text color:(UIColor*)color {
   _fileName.hidden = YES;
+  _details.hidden = YES;
   _status.text = text;
   _dot.backgroundColor = color;
 }
 
 - (void)refreshButtons {
   const BOOL ready = _game && _onPlay;
-  NSString* choose = ready ? Local(@"Change Folder", @"Ganti Folder") : Local(@"Choose Game Folder", @"Pilih Folder Game");
+  // Once a folder is loaded the button no longer asks for one, also when PLAY has to stay off.
+  NSString* choose = _game ? Local(@"Change Folder", @"Ganti Folder") : Local(@"Choose Game Folder", @"Pilih Folder Game");
   [self style:_play title:@"PLAY" icon:@"play.fill" primary:ready];
-  [self style:_load title:choose icon:@"folder.fill" primary:!ready];
+  [self style:_load title:choose icon:@"folder.fill" primary:!_game];
   UIButton* first = ready ? _play : _load;
   if (_actions.arrangedSubviews.firstObject != first) {
     [_actions removeArrangedSubview:first];
@@ -815,20 +871,24 @@ void OpenSite() {
 
 - (void)displayGame:(const GameCheck&)check {
   const BOOL found = check.state == GameState::kReady;
+  _check = check;
+  if (found && !_check.folder) _check.folder = check.url;
+  NSString* name = _check.folder.lastPathComponent;
   _game = found ? check.url : nil;
   NSString* heading = nil;
   NSString* detail = check.message;
   UIColor* color = UIColor.systemOrangeColor;
   if (found && _onPlay) {
-    heading = [NSString stringWithFormat:Local(@"Ready to play  ·  %@", @"Siap dimainkan  ·  %@"), _game.lastPathComponent];
-    detail = [NSString stringWithFormat:Local(@"%@  ·  Press PLAY to start.", @"%@  ·  Tekan PLAY untuk mulai."), check.message];
+    heading = [NSString stringWithFormat:Local(@"Loaded: %@", @"Dimuat: %@"), name];
+    detail = [NSString stringWithFormat:Local(@"%@  ·  All game files found. Press PLAY to start.", @"%@  ·  Semua file game ada. Tekan PLAY untuk mulai."), check.message];
     color = Lime();
   } else if (found) {
-    heading = Local(@"Game folder found", @"Folder game ditemukan");
-    detail = Local(@"This build can only check the folder. Install the IPA built for this game to enable PLAY.",
-                   @"Versi ini hanya memeriksa folder. Pasang IPA khusus game ini untuk mengaktifkan PLAY.");
+    heading = [NSString stringWithFormat:Local(@"Loaded: %@", @"Dimuat: %@"), name];
+    detail = [NSString stringWithFormat:Local(@"%@  ·  Your folder is fine. PLAY is off because this build has no game engine. Choosing the folder again does not change this.",
+        @"%@  ·  Folder Anda sudah benar. PLAY tidak aktif karena versi ini tidak berisi mesin game. Memilih folder lagi tidak mengubahnya."), check.message];
   } else if (check.state == GameState::kProblem) {
-    heading = Local(@"Check the game folder", @"Periksa folder game");
+    heading = name ? [NSString stringWithFormat:Local(@"Cannot load: %@", @"Tidak bisa dimuat: %@"), name]
+                   : Local(@"Check the game folder", @"Periksa folder game");
   } else {
     heading = Local(@"Choose a game folder to enable PLAY", @"Pilih folder game untuk mengaktifkan PLAY");
     color = Muted();
@@ -836,6 +896,7 @@ void OpenSite() {
   [self showStatus:detail color:color];
   _fileName.text = heading;
   _fileName.hidden = NO;
+  _details.hidden = !_check.folder;
   [self refreshButtons];
 }
 
@@ -870,14 +931,14 @@ void OpenSite() {
 
 - (void)documentPicker:(UIDocumentPickerViewController*)controller
     didPickDocumentsAtURLs:(NSArray<NSURL*>*)urls {
-  if (urls.firstObject && !_busy && !_chosen) [self import:urls.firstObject];
+  if (urls.firstObject && !_busy && !_chosen) [self useFolder:urls.firstObject];
 }
 
 - (void)documentPickerWasCancelled:(UIDocumentPickerViewController*)controller {
   if (!_busy && !_chosen) [self scanFolders];
 }
 
-- (void)showImportProblem:(NSString*)message {
+- (void)showFolderProblem:(NSString*)message folder:(NSURL*)folder {
   if (_game) {
     // A rejected replacement must not silently start the previous game under a new label.
     [self scanFolders];
@@ -886,83 +947,31 @@ void OpenSite() {
     [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleCancel handler:nil]];
     [self presentViewController:alert animated:YES completion:nil];
   } else {
-    const GameCheck error{GameState::kProblem, nil, message};
+    const GameCheck error{GameState::kProblem, nil, message, folder};
     [self displayGame:error];
   }
 }
 
-// Checks the folder where it is, then copies it into the app.
-- (void)import:(NSURL*)source {
+// Checks the folder and uses it where it is.
+- (void)useFolder:(NSURL*)source {
   _busy = YES;
   [self refreshButtons];
   [self showStatus:Local(@"Checking the game folder…", @"Memeriksa folder game…") color:Muted()];
-  UIApplication.sharedApplication.idleTimerDisabled = YES;
-  NSURL* documents = _documents;
   dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
     const BOOL scoped = [source startAccessingSecurityScopedResource];
     __block GameCheck check;
-    __block NSError* error = nil;
-    NSError* coordination = nil;
-    [[NSFileCoordinator new] coordinateReadingItemAtURL:source options:0 error:&coordination byAccessor:^(NSURL* folder) {
-      check = CheckGame(folder);
-      NSString* home = documents.URLByResolvingSymlinksInPath.path;
-      NSString* path = check.url.URLByResolvingSymlinksInPath.path;
-      if (check.state != GameState::kReady || [path isEqual:home] ||
-          [path.stringByDeletingLastPathComponent isEqual:home]) {
-        return;
-      }
-      // Stage into a new directory. Never delete a folder the user put in Files.
-      NSString* token = NSUUID.UUID.UUIDString;
-      NSURL* partial = [documents URLByAppendingPathComponent:[@".import-" stringByAppendingString:token] isDirectory:YES];
-      NSString* name = check.url.lastPathComponent;
-      if (!name.length || [name hasPrefix:@"."]) name = kGameName;
-      NSURL* target = [documents URLByAppendingPathComponent:name isDirectory:YES];
-      if ([NSFileManager.defaultManager fileExistsAtPath:target.path]) {
-        target = [documents URLByAppendingPathComponent:[NSString stringWithFormat:@"%@-%@", name, [token substringToIndex:8]] isDirectory:YES];
-      }
-      error = CopyGame(check.url, partial, ^(uint64_t done, uint64_t total) {
-        dispatch_async(dispatch_get_main_queue(), ^{
-          if (!self->_busy) {
-            return;
-          }
-          self->_progress.hidden = NO;
-          self->_progress.progress = total ? float(double(done) / double(total)) : 0;
-          [self showStatus:[NSString stringWithFormat:Local(@"Copying %.1f of %.1f GB. Keep the app open.", @"Menyalin %.1f dari %.1f GB. Biarkan aplikasi terbuka."),
-                                                      double(done) / 1e9, double(total) / 1e9]
-                     color:Lime()];
-        });
-      });
-      if (!error) {
-        check = CheckGame(partial);
-        if (check.state == GameState::kReady) {
-          NSError* move = nil;
-          [NSFileManager.defaultManager moveItemAtURL:partial toURL:target error:&move];
-          error = move;
-          if (!error) check.url = target;
-        }
-        if (error || check.state != GameState::kReady) [NSFileManager.defaultManager removeItemAtURL:partial error:nil];
-      }
-    }];
-    if (scoped) {
-      [source stopAccessingSecurityScopedResource];
-    }
-    NSError* failure = error ?: coordination;
+    NSError* failure = nil;
+    [[NSFileCoordinator new] coordinateReadingItemAtURL:source options:0 error:&failure
+                                             byAccessor:^(NSURL* folder) { check = CheckGame(folder); }];
+    if (!failure && check.state == GameState::kReady) RememberFolder(source);
+    if (scoped) [source stopAccessingSecurityScopedResource];
     dispatch_async(dispatch_get_main_queue(), ^{
-      UIApplication.sharedApplication.idleTimerDisabled = NO;
-      self->_progress.hidden = YES;
       self->_busy = NO;
       if (failure) {
-        const BOOL full = [failure.domain isEqualToString:NSCocoaErrorDomain] && failure.code == NSFileWriteOutOfSpaceError;
-        [self showImportProblem:full ? Local(@"The complete folder needs about 59 GB of free space.", @"Folder lengkap membutuhkan sekitar 59 GB ruang kosong.")
-             : [Local(@"Could not import the folder. ", @"Gagal mengimpor folder. ") stringByAppendingString:failure.localizedDescription]];
+        [self showFolderProblem:[Local(@"Could not open the folder. ", @"Folder tidak bisa dibuka. ") stringByAppendingString:failure.localizedDescription] folder:source];
       } else if (check.state != GameState::kReady) {
-        [self showImportProblem:check.message];
+        [self showFolderProblem:check.message folder:check.folder ?: source];
       } else {
-        NSUserDefaults* prefs = NSUserDefaults.standardUserDefaults;
-        if ([check.url.URLByResolvingSymlinksInPath.path isEqual:documents.URLByResolvingSymlinksInPath.path])
-          [prefs removeObjectForKey:@"Port.SelectedGameFolder"];
-        else
-          [prefs setObject:check.url.lastPathComponent forKey:@"Port.SelectedGameFolder"];
         [self scanFolders];
       }
     });
@@ -971,8 +980,18 @@ void OpenSite() {
 
 // MARK: Actions
 
-- (void)openSettings {
+- (void)openSettings { [self openSettingsAt:0]; }
+- (void)openFolderDetails { [self openSettingsAt:1]; }
+
+- (void)openSettingsAt:(NSInteger)tab {
+  if (_busy || _chosen || self.presentedViewController) return;
   LauncherSettings* settings = [LauncherSettings new];
+  settings.firstTab = tab;
+  settings.folder = _check.folder;
+  settings.documents = _documents;
+  settings.message = _check.message;
+  settings.folderReady = _game != nil;
+  settings.hasEngine = _onPlay != nil;
   settings.modalPresentationStyle = UIModalPresentationPageSheet;
   settings.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
   [self presentViewController:settings animated:YES completion:nil];

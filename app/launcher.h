@@ -2,5 +2,5 @@
 #pragma once
 #import <UIKit/UIKit.h>
 
-// Only a build that includes a compiled title and its memory image can offer Play.
+// play is nil in a build without the game engine: then PLAY stays off.
 UIViewController* MakeLauncher(NSURL* documents, void (^play)(NSURL* game));

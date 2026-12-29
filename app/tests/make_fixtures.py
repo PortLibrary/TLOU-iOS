@@ -32,3 +32,11 @@ for name in ['good','empty-archive']:
         f = out / name / path
         f.parent.mkdir(parents=True, exist_ok=True)
         f.write_bytes(b'' if name == 'empty-archive' and f.name == 'core.psarc' else b'test only')
+
+# the game deep inside other folders, one of its own subfolders, and packed games
+import shutil
+shutil.copytree(out / 'good', out / 'nested/PS4/Games/CUSA00552', dirs_exist_ok=True)
+(out / 'nested/Photos').mkdir(exist_ok=True)
+shutil.copytree(out / 'headers-only', out / 'mixed/a-broken', dirs_exist_ok=True)
+shutil.copytree(out / 'good', out / 'mixed/b-complete', dirs_exist_ok=True)
+(out / 'packed').mkdir(exist_ok=True); (out / 'packed/game.pkg').write_bytes(b'test only')
