@@ -11,3 +11,5 @@
 #define mach_vm_region_recurse(t, a, s, d, i, n) vm_region_recurse_64((t), (vm_address_t *)(a), (vm_size_t *)(s), (d), (i), (n))
 #define mach_vm_read_overwrite(t, a, s, d, o) vm_read_overwrite((t), (vm_address_t)(a), (vm_size_t)(s), (vm_address_t)(d), (vm_size_t *)(o))
 #define mach_vm_page_range_query(t, a, s, d, c) KERN_NOT_SUPPORTED
+#define mach_vm_map(t, a, s, m, f, o, off, c, cp, mp, i) \
+    vm_map((t), (vm_address_t *)(a), (vm_size_t)(s), (vm_address_t)(m), (f), (o), (vm_offset_t)(off), (c), (cp), (mp), (i))

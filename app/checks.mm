@@ -7,6 +7,8 @@
 #import <sys/utsname.h>
 #import <UIKit/UIKit.h>
 
+#include <initializer_list>
+
 static const uint64_t kGB = 1ull << 30, kMB = 1ull << 20;
 static NSString *const kKey = @"ramCheckMB"; // set while the RAM check runs, removed when it ends
 
@@ -28,6 +30,15 @@ static uint64_t LargestReserve(int prot) {
     return lo;
 }
 
+// The game's memory (6 GB in one piece) has to lie above the addresses it uses.
+static bool GameMemoryFits(void) {
+    const uint64_t size = 6 * kGB - 32 * kMB;  // the engine's smallest window (reserve_guest)
+    void *game = mmap((void *)(448 * kGB), size, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE | MAP_NORESERVE, -1, 0);
+    if (game == MAP_FAILED) return false;
+    munmap(game, size);
+    return (uint64_t)game >= 70 * kGB;
+}
+
 NSString *PreviousRunNote(void) {
     NSInteger mb = [NSUserDefaults.standardUserDefaults integerForKey:kKey];
     return mb > 0 ? [NSString stringWithFormat:@"iOS closed the last RAM check at %.1f GB", mb / 1024.0] : nil;
@@ -39,20 +50,26 @@ void RunChecks(void (^line)(NSString *, NSString *, int)) {
     line(@"Physical RAM", [NSString stringWithFormat:@"%.1f GB", NSProcessInfo.processInfo.physicalMemory / (double)kGB], 0);
 
     uint64_t rw = LargestReserve(PROT_READ | PROT_WRITE), none = LargestReserve(PROT_NONE);
-    // 64 GB is where PS4 user memory starts, so more than that keeps the original layout possible.
-    line(@"Address space", [NSString stringWithFormat:@"%llu GB (reserve only: %llu GB)", rw, none], rw > 64 ? 1 : rw >= 24 ? 0 : -1);
+    line(@"Address space", [NSString stringWithFormat:@"%llu GB (reserve only: %llu GB)", rw, none], 0);
+    const bool fits = GameMemoryFits();
+    line(@"Game memory", fits ? @"fits" : @"does not fit", fits ? 1 : -1);
 
-    // The engine maps one physical range at two guest addresses.
+    // The engine keeps physical memory in memory objects and maps each at one or more guest addresses.
     const size_t sz = 16 * kMB; const vm_size_t page = vm_page_size;
-    uint8_t *a = (uint8_t *)mmap(NULL, sz, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
-    uint8_t *b = (uint8_t *)mmap(NULL, sz, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    uint8_t *a = (uint8_t *)MAP_FAILED, *b = (uint8_t *)MAP_FAILED;
     bool alias = false;
+    memory_object_size_t length = sz; mach_port_t object = MACH_PORT_NULL;
+    if (mach_make_memory_entry_64(mach_task_self(), &length, 0, MAP_MEM_NAMED_CREATE | VM_PROT_READ | VM_PROT_WRITE, &object,
+                                  MACH_PORT_NULL) == KERN_SUCCESS) {
+        for (uint8_t **view : {&a, &b}) {
+            vm_address_t at = 0;
+            if (vm_map(mach_task_self(), &at, sz, 0, VM_FLAGS_ANYWHERE, object, 0, FALSE, VM_PROT_READ | VM_PROT_WRITE,
+                       VM_PROT_READ | VM_PROT_WRITE, VM_INHERIT_SHARE) == KERN_SUCCESS) *view = (uint8_t *)at;
+        }
+        mach_port_deallocate(mach_task_self(), object);
+    }
     if (a != MAP_FAILED && b != MAP_FAILED) {
-        a[0] = 1;
-        vm_address_t t = (vm_address_t)b; vm_prot_t c, m;
-        kern_return_t kr = vm_remap(mach_task_self(), &t, sz, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, mach_task_self(),
-                                    (vm_address_t)a, FALSE, &c, &m, VM_INHERIT_NONE);
-        a[page] = 77; alias = kr == KERN_SUCCESS && b[page] == 77;
+        a[page] = 77; alias = b[page] == 77;
         if (alias) { b[page + 1] = 78; alias = a[page + 1] == 78; }
     }
     line(@"Shared mapping", alias ? @"works" : @"failed", alias ? 1 : -1);

@@ -9,17 +9,27 @@
 extern "C" uint32_t dyld_get_active_platform(void);
 
 namespace {
-#if defined(TLOU_GAME_ID)
-constexpr const char* expectedID = TLOU_GAME_ID;
-bool Expected(const std::string& id) { return id == TLOU_GAME_ID; }
-#else
-// Without a compiled game both releases are fine to check.
-constexpr const char* expectedID = "CUSA00552 / CUSA00557";
-bool Expected(const std::string& id) { return id == "CUSA00552" || id == "CUSA00557"; }
-#endif
-
 NSString* FolderText(NSString* english, NSString* indonesian) {
   return [NSLocale.preferredLanguages.firstObject hasPrefix:@"id"] ? indonesian : english;
+}
+
+// The region of a release, or nil if this launcher does not run it.
+NSString* Region(const std::string& id) {
+  for (NSArray<NSString*>* release in GameReleases()) {
+    if (id == release[0].UTF8String) return release[1];
+  }
+  return nil;
+}
+
+NSString* ExpectedIDs() {
+  NSMutableArray<NSString*>* ids = [NSMutableArray array];
+  for (NSArray<NSString*>* release in GameReleases()) [ids addObject:release[0]];
+  return [ids componentsJoinedByString:@", "];
+}
+
+// Left Behind was also sold on its own; it does not hold the main game.
+bool LeftBehind(const std::string& id) {
+  return id == "CUSA00553" || id == "CUSA00555" || id == "CUSA00558" || id == "CUSA00560";
 }
 
 GameCheck Problem(NSString* message) { return {GameState::kProblem, nil, message}; }
@@ -57,9 +67,14 @@ GameCheck Inspect(NSURL* folder) {
   const auto& title = values.titleID;
   const auto& version = values.version;
   if (title.empty()) return Problem(FolderText(@"Could not read sce_sys/param.sfo.", @"File sce_sys/param.sfo tidak terbaca."));
-  if (!Expected(title)) {
-    return Problem([NSString stringWithFormat:FolderText(@"Selected %s. Choose the %s game folder.",
-                                                            @"Folder terpilih berisi %s. Pilih folder game %s."), title.c_str(), expectedID]);
+  NSString* region = Region(title);
+  if (!region && LeftBehind(title)) {
+    return Problem([NSString stringWithFormat:FolderText(@"%s is Left Behind on its own. Choose the full game: %@.",
+                                                            @"%s adalah Left Behind saja. Pilih game lengkapnya: %@."), title.c_str(), ExpectedIDs()]);
+  }
+  if (!region) {
+    return Problem([NSString stringWithFormat:FolderText(@"Selected %s. Choose The Last of Us Remastered: %@.",
+                                                            @"Folder terpilih berisi %s. Pilih The Last of Us Remastered: %@."), title.c_str(), ExpectedIDs()]);
   }
   if (version != "01.00") {
     return Problem(FolderText(@"This launcher requires the base game, version 1.00.",
@@ -74,7 +89,7 @@ GameCheck Inspect(NSURL* folder) {
       return Problem([NSString stringWithFormat:FolderText(@"Missing or empty file %@. Choose the complete game folder.", @"File %@ tidak ada atau kosong. Pilih folder game lengkap."), file[0]]);
     }
   }
-  return {GameState::kReady, folder, [NSString stringWithFormat:@"%s  ·  v1.00", title.c_str()]};
+  return {GameState::kReady, folder, [NSString stringWithFormat:@"%s  ·  %@  ·  v1.00", title.c_str(), region]};
 }
 
 NSArray<NSURL*>* Folders(NSURL* parent) {
@@ -129,6 +144,20 @@ NSString* PackedGame(NSURL* folder) {
 }
 
 }  // namespace
+
+NSArray<NSArray<NSString*>*>* GameReleases() {
+  NSArray<NSArray<NSString*>*>* all = @[
+    @[ @"CUSA00552", FolderText(@"USA", @"Amerika") ], @[ @"CUSA00556", FolderText(@"Europe", @"Eropa") ],
+    @[ @"CUSA00557", FolderText(@"Europe", @"Eropa") ], @[ @"CUSA00559", FolderText(@"Asia", @"Asia") ],
+    @[ @"CUSA00554", FolderText(@"Japan", @"Jepang") ],
+  ];
+#if defined(TLOU_GAME_ID)  // holds one compiled game
+  for (NSArray<NSString*>* release in all) {
+    if ([release[0] isEqual:@TLOU_GAME_ID]) return @[ release ];
+  }
+#endif
+  return all;
+}
 
 NSArray<NSArray*>* GameFiles(NSURL* folder) {
   NSMutableArray<NSArray*>* files = [NSMutableArray array];
@@ -243,7 +272,7 @@ GameCheck FindGame(NSURL* documents) {
   GameCheck best = Search(@[ documents ], 5);
   if (best.state != GameState::kMissing) return best;
   best.message = [NSString stringWithFormat:FolderText(
-      @"Pick any folder that holds the game (%s, version 1.00). The launcher finds and loads the rest.",
-      @"Pilih folder mana saja yang berisi game (%s, versi 1.00). Launcher mencari dan memuat sisanya."), expectedID];
+      @"Pick any folder that holds the game (%@, version 1.00). The launcher finds and loads the rest.",
+      @"Pilih folder mana saja yang berisi game (%@, versi 1.00). Launcher mencari dan memuat sisanya."), ExpectedIDs()];
   return best;
 }

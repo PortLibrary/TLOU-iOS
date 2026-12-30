@@ -11,6 +11,9 @@
 #import "../port_settings.h"
 #import "../touch_controls.h"
 #import "../game_folder.h"
+#import "../jit.h"
+#import "../jit_screen.h"
+#import "../local.h"
 #include <fcntl.h>
 #include <os/proc.h>
 #include <sys/stat.h>
@@ -25,10 +28,6 @@ extern "C" char* recomp_translate(const char* elf, const char* app, const char* 
 #endif
 
 extern "C" uint64_t ps4_metal_screen_presented_count(void);
-
-static NSString* Local(NSString* english, NSString* indonesian) {
-  return [NSLocale.preferredLanguages.firstObject hasPrefix:@"id"] ? indonesian : english;
-}
 
 // Keep the first part of the most recent startup log in this app's own cache.
 // Restore both streams after startup, or sooner if the game logs heavily.
@@ -68,6 +67,20 @@ static void CaptureStartup(void) {
   dispatch_resume(timer);
 }
 
+// A button on the screen before the game.
+@interface Choice : NSObject
+@property(nonatomic) NSString* title;
+@property(nonatomic, copy) void (^action)(void);
+@end
+@implementation Choice
++ (Choice*)title:(NSString*)title action:(void (^)(void))action {
+  Choice* choice = [Choice new];
+  choice.title = title;
+  choice.action = action;
+  return choice;
+}
+@end
+
 @interface GameScreen : UIViewController
 @property(nonatomic) NSURL* folder;
 @property(nonatomic) NSURL* image;
@@ -75,6 +88,7 @@ static void CaptureStartup(void) {
 @property(nonatomic) BOOL started;
 @property(nonatomic) UILabel* status;          // what happens before the game draws
 @property(nonatomic) UIProgressView* progress;
+@property(nonatomic) UIStackView* choices;     // what the user can do about it
 @property(nonatomic) FPSCounter* fps;
 @end
 
@@ -115,6 +129,7 @@ static void ReportProgress(double share, void* context) {
   self.view.backgroundColor = UIColor.blackColor;
   self.controls = [[TouchControls alloc] initWithFrame:self.view.bounds];
   self.controls.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+  self.controls.hidesWhenIdle = YES;
   [self.view addSubview:self.controls];
   self.status = [UILabel new];
   self.status.textColor = UIColor.whiteColor;
@@ -124,7 +139,11 @@ static void ReportProgress(double share, void* context) {
   self.status.accessibilityIdentifier = @"game.status";
   self.progress = [[UIProgressView alloc] initWithProgressViewStyle:UIProgressViewStyleDefault];
   self.progress.hidden = YES;
-  UIStackView* column = [[UIStackView alloc] initWithArrangedSubviews:@[ self.status, self.progress ]];
+  self.choices = [UIStackView new];
+  self.choices.spacing = 14;
+  self.choices.hidden = YES;
+  self.choices.distribution = UIStackViewDistributionFillEqually;
+  UIStackView* column = [[UIStackView alloc] initWithArrangedSubviews:@[ self.status, self.progress, self.choices ]];
   column.axis = UILayoutConstraintAxisVertical;
   column.spacing = 18;
   column.translatesAutoresizingMaskIntoConstraints = NO;
@@ -148,13 +167,78 @@ static void ReportProgress(double share, void* context) {
 - (void)pauseControls:(NSNotification*)note { [self.controls releaseAll]; }
 
 // Text before the game starts; nil hides it and shows the game with its controls.
-- (void)show:(NSString*)text progress:(BOOL)progress {
+- (void)show:(NSString*)text progress:(BOOL)progress { [self show:text progress:progress choices:@[]]; }
+
+- (void)show:(NSString*)text progress:(BOOL)progress choices:(NSArray<Choice*>*)choices {
   dispatch_async(dispatch_get_main_queue(), ^{
+    for (UIView* old in self.choices.arrangedSubviews) [old removeFromSuperview];
+    for (Choice* choice in choices) {
+      UIButton* button = [LauncherButton buttonWithConfiguration:UIButtonConfiguration.grayButtonConfiguration
+          primaryAction:[UIAction actionWithTitle:choice.title image:nil identifier:nil handler:^(UIAction*) { choice.action(); }]];
+      [button.heightAnchor constraintGreaterThanOrEqualToConstant:48].active = YES;
+      [self.choices addArrangedSubview:button];
+    }
+    self.choices.hidden = !choices.count;
     self.status.text = text;
     self.progress.hidden = !progress;
     self.controls.hidden = text != nil;
   });
 }
+
+#if !defined(TLOU_GAME_ID)
+// Waits on this thread until the translated game may run.
+- (void)waitForJIT {
+  if (jit::GetSupport() == jit::Support::kBuiltIn && jit::Pairing()) return [self turnOnJIT];
+  if (recomp_can_run_programs()) return;
+  [self show:Local(@"The game is ready. Now enable JIT for this app, for example with StikDebug.\nThe game starts by itself once JIT is on.",
+                   @"Game sudah siap. Sekarang aktifkan JIT untuk aplikasi ini, misalnya dengan StikDebug.\nGame mulai sendiri begitu JIT aktif.") progress:NO];
+  while (!recomp_can_run_programs()) [NSThread sleepForTimeInterval:0.5];
+}
+
+- (void)turnOnJIT {
+  Choice* setup = [Choice title:Local(@"JIT setup", @"Pengaturan JIT") action:^{
+    if (!self.presentedViewController) [self presentViewController:MakeJITScreen() animated:YES completion:nil];
+  }];
+  BOOL waiting = NO;
+  while (!jit::Attached()) {
+    if (jit::CheckLoopback() != jit::Loopback::kConnected) {
+      if (!waiting) {
+        waiting = YES;
+        dispatch_async(dispatch_get_main_queue(), ^{
+          Choice* open = [Choice title:loopback_app::OpenTitle() action:^{ loopback_app::Open(); }];
+          [self show:Local(@"Connect AppleJr Loopback in Clash Mi, then come back.\nThe game goes on by itself.",
+                           @"Sambungkan AppleJr Loopback di Clash Mi, lalu kembali ke sini.\nGame lanjut sendiri.") progress:NO choices:@[ open, setup ]];
+        });
+      }
+      [NSThread sleepForTimeInterval:0.7];
+      continue;
+    }
+    waiting = NO;
+    dispatch_async(dispatch_get_main_queue(), ^{ loopback_app::NoteWorked(); });
+    [self show:Local(@"Turning JIT on…\nThe first time takes longer, because Apple's developer files are downloaded.",
+                     @"Menyalakan JIT…\nPertama kali lebih lama karena file developer Apple diunduh dulu.") progress:NO];
+    __block NSString* problem = nil;
+    dispatch_semaphore_t answered = dispatch_semaphore_create(0);
+    dispatch_async(dispatch_get_main_queue(), ^{
+      jit::AskHelper(true, ^(NSString* why) {
+        problem = why;
+        dispatch_semaphore_signal(answered);
+      });
+    });
+    // The helper answers only when it has let go of the app again, or when it failed.
+    bool over = false;
+    for (int i = 0; i < 1200 && !over && !jit::Attached(); ++i) over = dispatch_semaphore_wait(answered, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 4)) == 0;
+    if (jit::Attached()) break;
+    if (!problem) problem = over ? Local(@"The debugger left too early.", @"Debugger lepas terlalu cepat.") : Local(@"The JIT helper does not answer.", @"Pembantu JIT tidak menjawab.");
+    NSLog(@"[jit] not on: %@", problem);
+    dispatch_semaphore_t again = dispatch_semaphore_create(0);
+    Choice* retry = [Choice title:Local(@"Try again", @"Coba lagi") action:^{ dispatch_semaphore_signal(again); }];
+    [self show:[NSString stringWithFormat:Local(@"JIT is not on yet: %@\nIf it stays that way, pair again in JIT setup.",
+                                                @"JIT belum aktif: %@\nKalau tetap gagal, pasangkan lagi di Pengaturan JIT."), problem] progress:NO choices:@[ retry, setup ]];
+    while (!jit::Attached() && dispatch_semaphore_wait(again, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 2)) != 0) {}
+  }
+}
+#endif
 
 // Runs the game on this thread and returns why it ended.
 - (NSString*)run {
@@ -187,19 +271,20 @@ static void ReportProgress(double share, void* context) {
     }
     if (![files moveItemAtURL:partial toURL:translation error:&error]) return error.localizedDescription;
   }
-  while (!recomp_can_run_programs()) {
-    [self show:Local(@"The game is ready. Now enable JIT for this app, for example with StikDebug.\nThe game starts by itself once JIT is on.",
-                     @"Game sudah siap. Sekarang aktifkan JIT untuk aplikasi ini, misalnya dengan StikDebug.\nGame mulai sendiri begitu JIT aktif.") progress:NO];
-    [NSThread sleepForTimeInterval:0.5];
-  }
+  [self waitForJIT];
   [self show:nil progress:NO];
   ps4_vfs_init(self.folder.fileSystemRepresentation, true);
   ps4_host_settings_init();
+  // NSLog does not reach the file CaptureStartup writes.
+  fprintf(stderr, "[player] version %s (%s), %llu MiB of RAM installed, %zu MiB left for this app\n",
+        [[NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"] UTF8String], [[NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleVersion"] UTF8String],
+        NSProcessInfo.processInfo.physicalMemory >> 20, os_proc_available_memory() >> 20);
   char error[256] = "";
   if (recomp_run_program(translation.fileSystemRepresentation, recomp_host_symbols, recomp_host_symbol_count, error, sizeof(error)))
     return Local(@"Game session ended.", @"Sesi game berakhir.");
-  // Prepared again next time: the files may be the reason.
-  [files removeItemAtURL:translation error:nil];
+  recomp_release_debugger();
+  // Prepared again next time if the files are the reason, not when iOS refused memory or JIT.
+  if (strncmp(error, "The translated game", 19) == 0) [files removeItemAtURL:translation error:nil];
   return [NSString stringWithFormat:Local(@"The game could not start: %s", @"Game tidak bisa dimulai: %s"), error];
 #endif
 }

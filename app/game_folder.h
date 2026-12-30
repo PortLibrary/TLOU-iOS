@@ -18,6 +18,8 @@ GameCheck FindGame(NSURL* documents);
 // The chosen folder is used where it is, also outside the app, and found again at the next start.
 void RememberFolder(NSURL* picked);
 NSURL* RememberedFolder();
+// The releases of the full game: {title ID, region}.
+NSArray<NSArray<NSString*>*>* GameReleases();
 // Every file the game needs, in order: path, size in bytes (NSNumber; 0 = missing or empty).
 NSArray<NSArray*>* GameFiles(NSURL* folder);
 // Where the folder is, as the Files app shows it: "The Last of Us › MyGame".

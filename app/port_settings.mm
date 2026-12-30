@@ -7,6 +7,16 @@
 #include <span>
 #include <string>
 
+@implementation LauncherButton
+- (BOOL)accessibilityActivate {
+  if (!self.enabled) {
+    return NO;
+  }
+  [self sendActionsForControlEvents:UIControlEventTouchUpInside];
+  return YES;
+}
+@end
+
 namespace port_settings {
 
 NSString* const kTouchChanged = @"TouchChanged";
@@ -16,6 +26,7 @@ namespace {
 NSString* const kTouchOpacity = @"TouchOpacity";
 NSString* const kTouchSize = @"TouchSize";
 NSString* const kTapToAim = @"TapToAim";
+NSString* const kHideTouch = @"HideTouchWhenIdle";
 
 struct Choice {
   const char* title;
@@ -37,13 +48,16 @@ constexpr Choice kLanguage[] = {{"English", "1"}, {"Español", "20"}, {"Françai
 constexpr Choice kSwitch[] = {{"Off", "0"}, {"On", "1"}};
 constexpr Choice kFrameRate[] = {{"30 FPS", "30"}, {"60 FPS", "60"}};
 constexpr Choice kFiltering[] = {{"Off", "1"}, {"4×", "4"}, {"Game", "-"}};
-constexpr Choice kMemory[] = {{"Save", "512 2500"}, {"Normal", "- -"}};
+constexpr Choice kTextures[] = {{"Half", "1"}, {"Full", "0"}};
+constexpr Choice kMemory[] = {{"Save", "320 2500"}, {"Normal", "- -"}};
 
 constexpr const char* kFPS = "TLOU_FPS";  // drawn by the app
 constexpr Option kGraphics[] = {
     {"Frame rate", "30 FPS halves the work each second and keeps the device cooler.", "PS4_FPS_LIMIT", kFrameRate, 1},
     {"Upscaling", "MetalFX makes the picture sharper on the display. Off is lighter.", "PS4_UPSCALE", kUpscaling, 1},
     {"Texture filtering", "Sharper floors and walls at an angle. Off is lighter.", "PS4_MAX_ANISO", kFiltering, 2},
+    {"Texture size", "Half uses about a quarter of the memory for large textures and looks a little softer.",
+     "PS4_GNM_TEX_DROP_MIPS", kTextures, 1},
     {"Graphics memory", "Save keeps fewer textures loaded, for devices with little RAM.",
      "PS4_GNM_TEX_CACHE_MB PS4_GNM_GPU_BUDGET_MB", kMemory, 1},
     {"Console mode", "PS4 Pro asks the game for a sharper picture and is much heavier.", "PS4_NEO_MODE", kMode, 0},
@@ -51,9 +65,9 @@ constexpr Option kGraphics[] = {
     {"Game language", "Used when your copy includes that language.", "PS4_LANG", kLanguage, 0},
 };
 // The first options of kGraphics, in order: the choice each preset takes. All use PS4 mode.
-constexpr int kPresetOptions = 5;
+constexpr int kPresetOptions = 6;
 constexpr const char* kPresetNames[] = {"Low", "Balanced", "High"};
-constexpr int kPresets[][kPresetOptions] = {{0, 0, 0, 0, 0}, {1, 0, 1, 0, 0}, {1, 1, 2, 1, 0}};
+constexpr int kPresets[][kPresetOptions] = {{0, 0, 0, 0, 0, 0}, {1, 0, 1, 0, 0, 0}, {1, 1, 2, 1, 1, 0}};
 constexpr Option kVibration = {"Vibration", "", "PS4_VIBRATION", kSwitch, 1};
 
 NSUserDefaults* Defaults() { return NSUserDefaults.standardUserDefaults; }
@@ -141,12 +155,14 @@ int Env(const char* name, int initial) {
 
 double TouchOpacity() { return Saved(kTouchOpacity, 0.9, 0.3, 1.0); }
 double TouchSize() { return Saved(kTouchSize, 1.0, 0.8, 1.15); }
+bool HideTouchWhenIdle() { return ![Defaults() objectForKey:kHideTouch] || [Defaults() boolForKey:kHideTouch]; }
 bool TapToAim() { return [Defaults() boolForKey:kTapToAim]; }
 
 int RecommendedPreset() {
-  // iOS reports a little less than the installed memory: 6 GB and less, 8 GB, 12 GB and more.
+  // iOS reports a little less than the installed memory: up to 8 GB (iPhone 15 Pro), 12 GB (iPhone 17 Pro),
+  // more (iPad Pro, Mac).
   const double gb = double(NSProcessInfo.processInfo.physicalMemory) / double(1ull << 30);
-  return gb < 7 ? 0 : gb < 10 ? 1 : 2;
+  return gb < 10 ? 0 : gb < 14 ? 1 : 2;
 }
 
 int GraphicsPreset() {
@@ -250,9 +266,17 @@ NSArray<UIView*>* ControllerRows() {
     [Defaults() setBool:((UISegmentedControl*)action.sender).selectedSegmentIndex == 1 forKey:kTapToAim];
     TouchChanged();
   }] forControlEvents:UIControlEventValueChanged];
+  UISwitch* hide = [UISwitch new];
+  hide.on = HideTouchWhenIdle();
+  hide.accessibilityIdentifier = @"touch.hide";
+  [hide addAction:[UIAction actionWithHandler:^(UIAction* action) {
+    [Defaults() setBool:((UISwitch*)action.sender).isOn forKey:kHideTouch];
+    TouchChanged();
+  }] forControlEvents:UIControlEventValueChanged];
   return @[ Row(pad ? (pad.vendorName ?: @"Controller") : @"Controller",
                 pad ? nil : @"Pair a PlayStation, Xbox or MFi controller in iPhone Settings, Bluetooth.", state),
             OptionRow(kVibration), Row(@"Aim button (L2)", @"Tap keeps aiming until you tap L2 again.", aim),
+            Row(@"Hide touch buttons", @"After 5 seconds without a touch. Touch the screen to bring them back.", hide),
             SliderRow(@"Touch button size", kTouchSize, TouchSize(), 0.8f, 1.15f),
             SliderRow(@"Touch button opacity", kTouchOpacity, TouchOpacity(), 0.3f, 1.0f) ];
 }

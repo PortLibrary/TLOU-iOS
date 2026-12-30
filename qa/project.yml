@@ -8,17 +8,22 @@ targets:
     type: application
     sources:
       - path: ../app
-        excludes: [out, tests, icon, runtime, build.sh, App.entitlements, Info.plist]
+        excludes: [out, tests, icon, runtime, jit-helper, licenses, build.sh, App.entitlements, Info.plist]
       - path: ../app/runtime/player.mm
       - path: ../app/icon
         includes: ["AppIcon*.png"]
+    postBuildScripts:
+      - name: JIT helper
+        path: helper/build.sh
+        basedOnDependencyAnalysis: false
     settings:
       base:
         INFOPLIST_FILE: ../app/Info.plist
         PRODUCT_BUNDLE_IDENTIFIER: com.portlibrary.tlou
+        ENABLE_USER_SCRIPT_SANDBOXING: NO
         CLANG_CXX_LANGUAGE_STANDARD: "c++20"
         OTHER_CPLUSPLUSFLAGS: "$(inherited) -Wno-vla-extension"
-        OTHER_LDFLAGS: "$(inherited) -framework UIKit -framework Foundation -framework Metal -framework CoreGraphics -framework QuartzCore -framework GameController -framework UniformTypeIdentifiers"
+        OTHER_LDFLAGS: "$(inherited) -framework UIKit -framework Foundation -framework Metal -framework CoreGraphics -framework QuartzCore -framework GameController -framework UniformTypeIdentifiers -framework Security -framework BackgroundTasks -framework UserNotifications $(SRCROOT)/../app/runtime/kit/lib-sim/libtlou_pairing.a"
   FolderFlowTests:
     platform: iOS
     type: bundle.unit-test

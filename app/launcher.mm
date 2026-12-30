@@ -9,17 +9,20 @@
 
 #import "checks.h"
 #import "game_folder.h"
+#import "jit.h"
+#import "jit_screen.h"
+#import "local.h"
 #import "port_settings.h"
 #import "touch_controls.h"
 
 namespace {
 
+NSString* LoadHint() {
+  return Local(@"Load your extracted game and select the game folder", @"Muat game yang sudah diekstrak dan pilih folder gamenya");
+}
+
 NSString* const kSite = @"https://portlibrary.com";
 NSString* const kGameName = @"The Last of Us";
-
-NSString* Local(NSString* english, NSString* indonesian) {
-  return [NSLocale.preferredLanguages.firstObject hasPrefix:@"id"] ? indonesian : english;
-}
 
 UIColor* Hex(uint32_t rgb, CGFloat alpha = 1) {
   return [UIColor colorWithRed:(rgb >> 16 & 255) / 255.0 green:(rgb >> 8 & 255) / 255.0
@@ -297,22 +300,9 @@ void OpenSite() {
 }
 @end
 
-// Runs its action at once for VoiceOver, Voice Control and other assistive presses, which otherwise
-// arrive as an imitated touch that the launcher's own run loop can miss.
-@interface LauncherButton : UIButton
-@end
-
-@implementation LauncherButton
-- (BOOL)accessibilityActivate {
-  if (!self.enabled) {
-    return NO;
-  }
-  [self sendActionsForControlEvents:UIControlEventTouchUpInside];
-  return YES;
-}
-@end
-
 // MARK: - Settings
+
+enum SettingsTab : NSInteger { kGraphicsTab, kFolderTab, kJITTab, kControllerTab, kCheckTab, kAboutTab };
 
 @interface LauncherSettings : UIViewController
 @property(nonatomic) NSURL* folder;     // the game folder that was found, also one with a problem
@@ -335,13 +325,18 @@ void OpenSite() {
   [super viewDidLoad];
   self.view.backgroundColor = Hex(0x11141B);
   self.view.tintColor = Lime();
-  _tabs = [[UISegmentedControl alloc] initWithItems:@[ @"Graphics", Local(@"Game folder", @"Folder game"), @"Controller", @"iPhone check", @"About" ]];
+  _tabs = [[UISegmentedControl alloc] initWithItems:@[ @"Graphics", Local(@"Game folder", @"Folder game"), @"JIT", @"Controller", @"iPhone check", @"About" ]];
   _tabs.selectedSegmentIndex = _firstTab;
+  _tabs.apportionsSegmentWidthsByContent = YES;
   [_tabs addTarget:self action:@selector(show) forControlEvents:UIControlEventValueChanged];
   UIButton* done = [LauncherButton buttonWithType:UIButtonTypeSystem];
   [done setTitle:@"Done" forState:UIControlStateNormal];
   done.titleLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleHeadline];
+  done.accessibilityIdentifier = @"settings.done";
   [done addTarget:self action:@selector(close) forControlEvents:UIControlEventTouchUpInside];
+  // The tabs give way on a small iPhone, not this button.
+  [done setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+  [_tabs setContentCompressionResistancePriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
   _scroll = [UIScrollView new];
   _scroll.alwaysBounceVertical = YES;
   _rows = [UIStackView new];
@@ -393,12 +388,22 @@ void OpenSite() {
   return row;
 }
 
+// The game codes this launcher takes.
+- (UIView*)releasesRow {
+  NSMutableArray<NSString*>* lines = [NSMutableArray array];
+  for (NSArray<NSString*>* release in GameReleases()) [lines addObject:[release componentsJoinedByString:@"  ·  "]];
+  UIView* row = port_settings::Row(Local(@"Supported game codes (version 1.00)", @"Kode game yang didukung (versi 1.00)"),
+                                   [lines componentsJoinedByString:@"\n"], nil);
+  row.accessibilityIdentifier = @"game.codes";
+  return row;
+}
+
 // Which folder is loaded, what it holds, and what PLAY is waiting for.
 - (NSArray<UIView*>*)folderRows {
   if (!_folder) {
     return @[ port_settings::Row(Local(@"No game folder loaded", @"Belum ada folder game"),
-        Local(@"Tap Choose Game Folder on the first screen. Any folder that holds the game will do.",
-              @"Ketuk Pilih Folder Game di layar awal. Folder mana saja yang berisi game bisa dipilih."), nil) ];
+        Local(@"Tap Select Folder on the first screen. Any folder that holds the game will do.",
+              @"Ketuk Pilih Folder di layar awal. Folder mana saja yang berisi game bisa dipilih."), nil), [self releasesRow] ];
   }
   NSArray<NSArray*>* files = GameFiles(_folder);
   NSUInteger found = 0;
@@ -407,6 +412,7 @@ void OpenSite() {
   [rows addObject:[self valueRow:_folder.lastPathComponent detail:FolderPlace(_folder, _documents)
       value:_folderReady ? Local(@"Loaded", @"Dimuat") : Local(@"Not loaded", @"Belum dimuat") good:_folderReady]];
   [rows addObject:port_settings::Row(Local(@"Result", @"Hasil"), _message, nil)];
+  [rows addObject:[self releasesRow]];
   [rows addObject:[self valueRow:@"PLAY"
       detail:!_hasEngine ? Local(@"This build has no game engine: it is for the simulator. A different folder does not change this.",
                                  @"Versi ini tidak berisi mesin game: hanya untuk simulator. Mengganti folder tidak mengubah hal ini.")
@@ -471,14 +477,14 @@ void OpenSite() {
       dispatch_sync(dispatch_get_main_queue(), ^{
         NSArray* result = @[ name, value, @(state) ];
         [self->_results addObject:result];
-        if (self->_tabs.selectedSegmentIndex == 3) {
+        if (self->_tabs.selectedSegmentIndex == kCheckTab) {
           [self->_rows addArrangedSubview:[self resultRow:result]];
         }
       });
     });
     dispatch_async(dispatch_get_main_queue(), ^{
       self->_checking = NO;
-      if (self->_tabs.selectedSegmentIndex == 3) {
+      if (self->_tabs.selectedSegmentIndex == kCheckTab) {
         [self show];
       }
     });
@@ -509,17 +515,19 @@ void OpenSite() {
     [row removeFromSuperview];
   }
   NSArray<UIView*>* rows = nil;
-  if (_tabs.selectedSegmentIndex == 0) {
+  if (_tabs.selectedSegmentIndex == kGraphicsTab) {
     rows = port_settings::GraphicsRows();
-  } else if (_tabs.selectedSegmentIndex == 1) {
+  } else if (_tabs.selectedSegmentIndex == kFolderTab) {
     rows = [self folderRows];
-  } else if (_tabs.selectedSegmentIndex == 2) {
+  } else if (_tabs.selectedSegmentIndex == kJITTab) {
+    rows = @[ [JITPanel new] ];
+  } else if (_tabs.selectedSegmentIndex == kControllerTab) {
     UIButton* open = [LauncherButton buttonWithType:UIButtonTypeSystem];
     [open setTitle:@"Open" forState:UIControlStateNormal];
     [open addTarget:self action:@selector(tryTouch) forControlEvents:UIControlEventTouchUpInside];
     rows = [@[ port_settings::Row(@"Touch controls", @"Try the buttons on the screen and move them where you like.", open) ]
         arrayByAddingObjectsFromArray:port_settings::ControllerRows()];
-  } else if (_tabs.selectedSegmentIndex == 3) {
+  } else if (_tabs.selectedSegmentIndex == kCheckTab) {
     rows = [self checkRows];
   } else {
     UIButton* visit = [LauncherButton buttonWithType:UIButtonTypeSystem];
@@ -530,7 +538,7 @@ void OpenSite() {
       port_settings::Row(@"PortLibrary.com", @"Download more iPhone and iPad ports.", visit),
       port_settings::Note(Local(@"Choose any folder that holds the game. The launcher finds eboot.bin, data.psarc and the build, sce_module and sce_sys folders by itself, uses them where they are without copying, and remembers the folder.",
                                 @"Pilih folder mana saja yang berisi game. Launcher mencari sendiri eboot.bin, data.psarc serta folder build, sce_module dan sce_sys, memakainya langsung tanpa menyalin, lalu mengingat foldernya.")),
-      port_settings::Note(@"Work in progress. Built on PS4Recomp and its TLOU-Remastered-Mac fork, with code from shadPS4 (GPL-2.0)."),
+      port_settings::Note(@"Work in progress. Built on PS4Recomp and its TLOU-Remastered-Mac fork, with code from shadPS4 (GPL-2.0). Automatic JIT uses StikJIT (MPL-2.0) and idevice (MIT)."),
       port_settings::Note(@"Not affiliated with or endorsed by Sony Interactive Entertainment or Naughty Dog. All names belong to their owners."),
     ];
   }
@@ -566,6 +574,7 @@ void OpenSite() {
   NSURL* _game;
   BOOL _busy;
   BOOL _introDone;
+  BOOL _ownJIT;  // the user turns JIT on with another app
   UIView* _intro;
   PortMarkView* _introMark;
 }
@@ -658,7 +667,7 @@ void OpenSite() {
 
   _play = [self button:@"PLAY" icon:@"play.fill" action:@selector(play)];
   _play.accessibilityIdentifier = @"game.play";
-  _load = [self button:Local(@"Choose Game Folder", @"Pilih Folder Game") icon:@"folder.fill" action:@selector(load)];
+  _load = [self button:Local(@"Select Folder", @"Pilih Folder") icon:@"folder.fill" action:@selector(load)];
   _load.accessibilityIdentifier = @"game.folder";
   _load.accessibilityHint = Local(@"Any folder that holds the game will do.", @"Folder mana saja yang berisi game bisa dipilih.");
   _settings = [self button:Local(@"Settings", @"Pengaturan") icon:@"slider.horizontal.3" action:@selector(openSettings)];
@@ -853,8 +862,7 @@ void OpenSite() {
 
 - (void)refreshButtons {
   const BOOL ready = _game && _onPlay;
-  // Once a folder is loaded the button no longer asks for one, also when PLAY has to stay off.
-  NSString* choose = _game ? Local(@"Change Folder", @"Ganti Folder") : Local(@"Choose Game Folder", @"Pilih Folder Game");
+  NSString* choose = Local(@"Select Folder", @"Pilih Folder");
   [self style:_play title:@"PLAY" icon:@"play.fill" primary:ready];
   [self style:_load title:choose icon:@"folder.fill" primary:!_game];
   UIButton* first = ready ? _play : _load;
@@ -864,7 +872,7 @@ void OpenSite() {
   }
   _play.enabled = ready && !_busy;
   _play.accessibilityHint = ready ? _game.lastPathComponent :
-    Local(@"Choose the complete game folder first.", @"Pilih folder game lengkap dahulu.");
+    Local(@"Select the complete game folder first.", @"Pilih folder game lengkap dahulu.");
   _settings.enabled = !_busy;
   _load.enabled = !_busy;
 }
@@ -884,13 +892,12 @@ void OpenSite() {
     color = Lime();
   } else if (found) {
     heading = [NSString stringWithFormat:Local(@"Loaded: %@", @"Dimuat: %@"), name];
-    detail = [NSString stringWithFormat:Local(@"%@  ·  Your folder is fine. PLAY is off because this build has no game engine. Choosing the folder again does not change this.",
-        @"%@  ·  Folder Anda sudah benar. PLAY tidak aktif karena versi ini tidak berisi mesin game. Memilih folder lagi tidak mengubahnya."), check.message];
+    detail = LoadHint();
   } else if (check.state == GameState::kProblem) {
     heading = name ? [NSString stringWithFormat:Local(@"Cannot load: %@", @"Tidak bisa dimuat: %@"), name]
                    : Local(@"Check the game folder", @"Periksa folder game");
   } else {
-    heading = Local(@"Choose a game folder to enable PLAY", @"Pilih folder game untuk mengaktifkan PLAY");
+    heading = LoadHint();
     color = Muted();
   }
   [self showStatus:detail color:color];
@@ -980,8 +987,8 @@ void OpenSite() {
 
 // MARK: Actions
 
-- (void)openSettings { [self openSettingsAt:0]; }
-- (void)openFolderDetails { [self openSettingsAt:1]; }
+- (void)openSettings { [self openSettingsAt:kGraphicsTab]; }
+- (void)openFolderDetails { [self openSettingsAt:kFolderTab]; }
 
 - (void)openSettingsAt:(NSInteger)tab {
   if (_busy || _chosen || self.presentedViewController) return;
@@ -1016,8 +1023,31 @@ void OpenSite() {
   }
 }
 
+// The first PLAY on iOS 27: without a pairing the launcher cannot turn JIT on.
+- (void)askToPair {
+  UIAlertController* ask = [UIAlertController alertControllerWithTitle:Local(@"The game needs JIT", @"Game ini perlu JIT")
+      message:Local(@"Pair the launcher with this device once, and PLAY turns JIT on by itself.",
+                    @"Pasangkan launcher dengan perangkat ini sekali saja, lalu PLAY menyalakan JIT sendiri.")
+      preferredStyle:UIAlertControllerStyleAlert];
+  UIAlertAction* pair = [UIAlertAction actionWithTitle:Local(@"Pair with this device", @"Pasangkan dengan perangkat ini")
+      style:UIAlertActionStyleDefault handler:^(UIAlertAction*) { [self presentViewController:MakeJITScreen() animated:YES completion:nil]; }];
+  [ask addAction:pair];
+  [ask addAction:[UIAlertAction actionWithTitle:Local(@"Use StikDebug instead", @"Pakai StikDebug saja") style:UIAlertActionStyleDefault
+      handler:^(UIAlertAction*) {
+    self->_ownJIT = YES;
+    [self play];
+  }]];
+  [ask addAction:[UIAlertAction actionWithTitle:Local(@"Cancel", @"Batal") style:UIAlertActionStyleCancel handler:nil]];
+  ask.preferredAction = pair;
+  [self presentViewController:ask animated:YES completion:nil];
+}
+
 - (void)play {
   if (_busy || !_game || !_onPlay || _chosen) {
+    return;
+  }
+  if (jit::GetSupport() == jit::Support::kBuiltIn && !jit::Pairing() && !_ownJIT) {
+    [self askToPair];
     return;
   }
   _chosen = _game;

@@ -2,15 +2,15 @@
 
 Work in progress. The PS4 version of The Last of Us Remastered, recompiled to native ARM64 and drawn with Metal on iPhone and iPad. By [PortLibrary.com](https://portlibrary.com).
 
-<img src="docs/launcher.png" width="640" alt="The launcher with the loaded folder, Play and Settings">
+<img src="docs/launcher.png" width="640" alt="The launcher with Select Folder, Play and Settings">
 
 - **One app for everyone.** It holds no game code. It translates the game from your own folder, on your device, the first time you press **PLAY**.
-- **JIT is needed** on iPhone and iPad to run the translated code, for example with StikDebug. A build made from your own copy on a Mac does not need it.
+- **JIT is needed** on iPhone and iPad to run the translated code. On iOS 27 and later the app turns it on by itself after a one-time setup; on older versions use StikDebug. A build made from your own copy on a Mac does not need it.
 - **iOS 18.0 or later.**
 - **Launcher** that finds the game in any folder you choose, shows which folder is loaded and lists every file it needs.
 - **Graphics presets** Low, Balanced and High, for weaker and stronger devices.
 - **FPS counter:** a small one in the corner, if you want it. Green, amber or red shows how close the game is to its frame rate.
-- **Controls:** touch controls you can move, or a game controller.
+- **Controls:** touch controls you can move, or a game controller. The buttons hide after 5 seconds without a touch, and a touch brings them back. You can turn this off in **Settings > Controller**.
 
 > This repository has no game, no game code and no IPA. You need a dump of your own copy.
 
@@ -20,29 +20,42 @@ Work in progress. The PS4 version of The Last of Us Remastered, recompiled to na
 |---|---|
 | Mac, build made from a game copy | Starts, loads and plays the opening cinematic in PlayCover. Gameplay has not been tested |
 | Mac, translation in the app | A small homebrew program is translated in the app and runs, also when padded to 422 MB of code. The Last of Us has not been confirmed this way |
-| iPhone and iPad | Not tested, JIT included |
+| iPhone 17 Pro | Version 0.9.2 starts the game with JIT. Menus and videos are smooth, the 3D world drops to 15 to 23 FPS in heavy scenes. Memory use reached 2.8 GB. The story has not been played through |
+| Other iPhones and iPads | Not tested |
 
-The game needs several gigabytes of memory, so it may not fit on an iPhone. Settings has an **iPhone check** that measures this.
+Version 0.9.3 does about 15% less processor work per frame in a load test on a Mac. The gain on an iPhone has not been measured yet.
+
+The game needs several gigabytes of memory, so it may not fit on devices with less than the 12 GB of the iPhone 17 Pro. It also needs 6 GB of address space in one piece; a special layout for the little that a free signing account gives has only been tested on a Mac. Settings has an **iPhone check** that measures both.
 
 ## Supported game
 
-The base game, version **1.00**, title ID `CUSA00552` or `CUSA00557`. The same app works with both.
+The full game, version **1.00**. The same app takes every release:
+
+| Title ID | Region |
+|---|---|
+| `CUSA00552` | USA |
+| `CUSA00556`, `CUSA00557` | Europe |
+| `CUSA00559` | Asia |
+| `CUSA00554` | Japan |
+
+The launcher accepts all five, but `CUSA00554`, `CUSA00556` and `CUSA00559` have not been tested. *Left Behind* sold on its own (`CUSA00553`, `CUSA00555`, `CUSA00558`, `CUSA00560`) is not the full game and does not work.
 
 The folder must be a readable dump of your own copy with `eboot.bin`, `data.psarc`, `build`, `sce_module` and `sce_sys`. PKG files and encrypted dumps are not supported, and this project has no tools to open them.
 
 ## Build
 
-You need a Mac with Apple silicon, Xcode with the iOS 18 SDK or later, CMake, Ninja, Go 1.26 or later and Python 3.
+You need a Mac with Apple silicon, Xcode with the iOS 18 SDK or later, CMake, Ninja, Go 1.26 or later, Python 3, and Rust through rustup with the targets `aarch64-apple-ios` and `aarch64-apple-ios-sim`.
 
 ```sh
 git clone https://github.com/PortLibrary/TLOU-iOS.git
 cd TLOU-iOS
 scripts/setup.sh        # downloads the engine source and adds this port's changes
 scripts/build-libs.sh   # builds FFmpeg, FreeType, the shader compiler and the engine
+scripts/build-jit.sh    # builds the pairing library and downloads StikJIT
 bash app/build.sh device
 ```
 
-The IPA lands in `app/out/`. Install it with your usual sideloading tool, signed with a development certificate so that JIT can be enabled.
+The IPA lands in `app/out/`. Install it with your usual sideloading tool, signed with a development certificate so that JIT can be enabled. Keep the app extension (**JITHelper**) when your tool asks about extensions: it turns JIT on.
 
 ### Without JIT
 
@@ -50,9 +63,19 @@ The IPA lands in `app/out/`. Install it with your usual sideloading tool, signed
 
 ## Play
 
-1. Put the game folder on your device, open the app and tap **Choose Game Folder**. Any folder that holds the game will do: the app finds the game, checks it and uses it where it is, without copying it. It remembers the folder.
+1. Put the game folder on your device, open the app and tap **Select Folder**. Any folder that holds the game will do: the app finds the game, checks it and uses it where it is, without copying it. It remembers the folder.
 2. Tap **PLAY**. The first time, the app prepares the game and shows the progress. The result is kept, so later starts skip this.
-3. On iPhone or iPad, enable JIT for the app when it asks. The game starts by itself once JIT is on.
+3. On iPhone or iPad the game needs JIT. The game starts by itself once JIT is on.
+
+### JIT on iOS 27 and later
+
+The app turns JIT on by itself after a one-time setup in **Settings › JIT**, without a computer:
+
+1. **Pair with this device.** Tap **Pair**, then open the iPhone's Settings › Privacy & Security › Developer Mode, tap "Pair with The Last of Us" and type the code the app shows. The pairing stays in the Keychain of this device.
+2. **Clash Mi.** iOS lets an app reach its own device's JIT service only through a VPN. The app helps you to add a small profile to the free app Clash Mi, which sends one local address back to the device.
+3. **Check** tests both steps.
+
+After that, **PLAY** turns JIT on. This works on an iPhone 17 Pro. On older versions of iOS, or without the setup, enable JIT with StikDebug.
 
 **Folder details** shows the loaded folder, its files and, when **PLAY** is off, the reason.
 
@@ -65,10 +88,11 @@ The IPA lands in `app/out/`. Install it with your usual sideloading tool, signed
 | Frame rate | 30 FPS | 60 FPS | 60 FPS |
 | MetalFX upscaling | Off | Off | On |
 | Texture filtering | Off | 4x at most | The game's own |
+| Texture size | Half | Half | Full |
 | Graphics memory | Save | Save | Normal |
 | Console mode | PS4 | PS4 | PS4 |
 
-The game always draws at 1080p, also with Low. The gain in the game itself has not been measured yet.
+The game always draws at 1080p, also with Low. On an iPhone 17 Pro, start with 30 FPS, upscaling off and texture size Half.
 
 ## Changes to the engine
 
@@ -87,16 +111,17 @@ scripts/check.sh   # folder, title and touch checks, with made-up files
 
 In `upstream/mac`, `go test ./...` runs the engine's tests. They compare the assembler with 3,096 instructions assembled by clang, and assemble what the translator writes for random x86-64 code.
 
-`qa/project.yml` (XcodeGen) has a simulator test for the launcher's buttons, messages, graphics presets and FPS counter.
+`qa/project.yml` (XcodeGen) has simulator tests for the launcher: buttons, messages, graphics presets, FPS counter, the JIT setup and the process that turns JIT on, there with a made-up StikJIT. `cargo test` in `pairing` pairs the library with a made-up iPhone.
 
 ## Credits
 
 - [Liawyer/TLOU-Remastered-Mac](https://github.com/Liawyer/TLOU-Remastered-Mac): the Mac port and PS4Recomp fork this builds on
 - [shadPS4](https://github.com/shadps4-emu/shadPS4): code used by the engine
 - [bbcpu](https://github.com/nekodesusan-prog/bbcpu): how code is made executable on iOS, adapted from its GPL-2.0-or-later source
-- [StikJIT](https://github.com/StikDebug/StikJIT): the debugger protocol for JIT on newer devices
+- [StikJIT](https://github.com/StikDebug/StikJIT): the debugger protocol for JIT on newer devices, and the framework that turns JIT on (MPL-2.0)
+- [idevice](https://github.com/jkcoxson/idevice): the pairing protocol (MIT)
 - FFmpeg and FreeType
 
-Released under the GNU General Public License, version 2. See [LICENSE](LICENSE).
+Released under the GNU General Public License, version 2 or later. See [LICENSE](LICENSE). The licences of the libraries for pairing and JIT are in `app/licenses`; some are Apache-2.0, so an app built with them is under version 3 as a whole.
 
 Not affiliated with or endorsed by Sony Interactive Entertainment or Naughty Dog. All names belong to their owners.

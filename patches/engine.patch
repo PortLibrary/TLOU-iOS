@@ -1,3 +1,66 @@
+diff --git a/3rdparty/gcn-recompiler/src/api/gcn_recompiler.cpp b/3rdparty/gcn-recompiler/src/api/gcn_recompiler.cpp
+index 53ca3d7..fa28342 100644
+--- a/3rdparty/gcn-recompiler/src/api/gcn_recompiler.cpp
++++ b/3rdparty/gcn-recompiler/src/api/gcn_recompiler.cpp
+@@ -1688,7 +1688,18 @@ GCN_API int gcn_shader_find_compatible_flat(const gcn_shader* const* list, uint3
+         if (!ToRuntimeInfo(*runtime, rt, nullptr)) {
+             return -1;
+         }
+-        Info tmp = base->info;
++        struct Scratch {
++            const gcn_shader* s;
++            std::unique_ptr<Info> info;
++            explicit Scratch(const gcn_shader* s_) : s(s_), info(s_->scratch_info.exchange(nullptr)) {
++                if (!info) info = std::make_unique<Info>(s->info);
++            }
++            ~Scratch() {
++                info->user_data = {}; // ud is gone after this call
++                delete s->scratch_info.exchange(info.release());
++            }
++        } scratch(base);
++        Info& tmp = *scratch.info;
+         tmp.user_data = std::span<const u32>(ud);
+         tmp.flattened_ud_buf.assign(flatbuf, flatbuf + base->info.srt_info.flattened_bufsize_dw);
+         const StageSpecialization spec(tmp, rt, base->profile, Backend::Bindings{});
+diff --git a/3rdparty/gcn-recompiler/src/api/gcn_shader_cache.cpp b/3rdparty/gcn-recompiler/src/api/gcn_shader_cache.cpp
+index f781d85..4682502 100644
+--- a/3rdparty/gcn-recompiler/src/api/gcn_shader_cache.cpp
++++ b/3rdparty/gcn-recompiler/src/api/gcn_shader_cache.cpp
+@@ -64,7 +64,7 @@ constexpr char kCacheId[] = GCN_BUILD_ID "-f" GCN_SHADER_CACHE_FORMAT;
+ static_assert(sizeof(InfoPersistent) == 9208, "update gcn_shader_cache.cpp for InfoPersistent");
+ static_assert(sizeof(Info) == 9696, "update gcn_shader_cache.cpp for Info");
+ static_assert(sizeof(StageSpecialization) == 2120, "update gcn_shader_cache.cpp for StageSpecialization");
+-static_assert(sizeof(gcn_shader) == 12400, "update gcn_shader_cache.cpp for gcn_shader");
++static_assert(sizeof(gcn_shader) == 12408, "update gcn_shader_cache.cpp for gcn_shader");
+ static_assert(std::is_trivially_copyable_v<RuntimeInfo>);
+ static_assert(std::is_trivially_copyable_v<Profile>);
+ static_assert(StageSpecialization::MaxStageResources % 64 == 0);
+diff --git a/3rdparty/gcn-recompiler/src/api/gcn_shader_internal.h b/3rdparty/gcn-recompiler/src/api/gcn_shader_internal.h
+index 4ee168d..a47dae5 100644
+--- a/3rdparty/gcn-recompiler/src/api/gcn_shader_internal.h
++++ b/3rdparty/gcn-recompiler/src/api/gcn_shader_internal.h
+@@ -7,6 +7,7 @@
+ #pragma once
+ 
+ #include <array>
++#include <atomic>
+ #include <string>
+ #include <vector>
+ 
+@@ -31,4 +32,13 @@ struct gcn_shader {
+     u64 code_addr{};
+     u32 code_size{};
+     GcnMsl::Bindings msl_bindings;
++    // A copy of info for gcn_shader_find_compatible_flat, which gives it a draw's flattened user
++    // data. Copying info for each draw and dispatch was a quarter of the renderer's work before
++    // encoding. Taken and put back whole, so two threads never share one.
++    mutable std::atomic<Shader::Info*> scratch_info{nullptr};
++
++    gcn_shader() = default;
++    gcn_shader(const gcn_shader&) = delete;
++    gcn_shader& operator=(const gcn_shader&) = delete;
++    ~gcn_shader() { delete scratch_info.load(); }
+ };
 diff --git a/cmd/host-symbols/main.go b/cmd/host-symbols/main.go
 new file mode 100644
 index 0000000..170f852
@@ -6996,6 +7059,439 @@ index 7555cde..f89d34b 100644
  	if err != nil {
  		t.Fatal(err)
  	}
+diff --git a/pkg/disasm/cfg.go b/pkg/disasm/cfg.go
+index c47a4dc..43a0b45 100644
+--- a/pkg/disasm/cfg.go
++++ b/pkg/disasm/cfg.go
+@@ -292,7 +292,7 @@ func (d *Disassembler) inCode(addr uint64) bool {
+ 	if d == nil || d.elf == nil {
+ 		return false
+ 	}
+-	if addr >= uint64(len(d.elf.MemoryImage)) {
++	if !d.elf.ContainsVA(addr) {
+ 		return false
+ 	}
+ 	exec := addr >= d.textStart && addr < d.textEnd
+@@ -573,7 +573,7 @@ func (d *Disassembler) disasmLinearFunction(entryAddr uint64, size uint64) (*Fun
+ 			break
+ 		}
+ 
+-		inst, err := Decode(d.elf.MemoryImage[pc:])
++		inst, err := Decode(d.elf.Bytes(pc))
+ 		if err != nil || inst.Len == 0 || d.crossesPendingData(pc, pc+uint64(inst.Len)) {
+ 			// Do not truncate the rest of the function on an unexpected byte or decode failure.
+ 			// Insert a 1-byte UD2 placeholder so execution traps if reached, and continue
+@@ -973,11 +973,11 @@ func (d *Disassembler) disasmBranchFollowing(entryAddr uint64) (*Function, []uin
+ 			var curBlock []Instruction
+ 
+ 			for pc < fnEnd && d.inCode(pc) {
+-				if pc >= uint64(len(d.elf.MemoryImage)) {
++				if !d.elf.ContainsVA(pc) {
+ 					break
+ 				}
+ 
+-				inst, err := Decode(d.elf.MemoryImage[pc:])
++				inst, err := Decode(d.elf.Bytes(pc))
+ 				if err != nil || inst.Len == 0 || d.crossesPendingData(pc, pc+uint64(inst.Len)) {
+ 					break
+ 				}
+diff --git a/pkg/disasm/jumptable.go b/pkg/disasm/jumptable.go
+index 2f0d757..c76a5a9 100644
+--- a/pkg/disasm/jumptable.go
++++ b/pkg/disasm/jumptable.go
+@@ -714,7 +714,6 @@ func (d *Disassembler) readResolvedTargets(sw ResolvedJumpTable, fnStart, fnEnd
+ 	if d == nil || d.elf == nil {
+ 		return nil
+ 	}
+-	img := d.elf.MemoryImage
+ 	bounded := fnEnd > fnStart
+ 
+ 	limit := sw.Count
+@@ -742,25 +741,25 @@ func (d *Disassembler) readResolvedTargets(sw ResolvedJumpTable, fnStart, fnEnd
+ 	seen := make(map[uint64]struct{}, 8)
+ 
+ 	for i := 0; i < limit; i++ {
+-		off := sw.TableAddr + uint64(i)*entrySize
+-		if off+entrySize > uint64(len(img)) {
++		entry := d.elf.Bytes(sw.TableAddr + uint64(i)*entrySize)
++		if uint64(len(entry)) < entrySize {
+ 			break
+ 		}
+ 
+ 		var target uint64
+ 		switch sw.Format {
+ 		case TableFormatRel32:
+-			rel := int32(binary.LittleEndian.Uint32(img[off : off+4]))
++			rel := int32(binary.LittleEndian.Uint32(entry))
+ 			if sw.Count > 0 || sw.BaseAddr != sw.TableAddr || rel != 0 {
+ 				target = uint64(int64(sw.BaseAddr) + int64(rel))
+ 			}
+ 		case TableFormatAbs64:
+-			target = binary.LittleEndian.Uint64(img[off : off+8])
++			target = binary.LittleEndian.Uint64(entry)
+ 		case TableFormatRel8:
+-			rel := int8(img[off])
++			rel := int8(entry[0])
+ 			target = uint64(int64(sw.BaseAddr) + int64(rel))
+ 		case TableFormatRel16:
+-			rel := int16(binary.LittleEndian.Uint16(img[off : off+2]))
++			rel := int16(binary.LittleEndian.Uint16(entry))
+ 			target = uint64(int64(sw.BaseAddr) + int64(rel))
+ 		}
+ 
+diff --git a/pkg/disasm/seed.go b/pkg/disasm/seed.go
+index 3eb2ea6..a16d9d6 100644
+--- a/pkg/disasm/seed.go
++++ b/pkg/disasm/seed.go
+@@ -75,11 +75,11 @@ func SeedEntryPoints(loaded *elfloader.LoadedELF, allSymbols bool) []uint64 {
+ 		default:
+ 			continue
+ 		}
+-		if rel.Offset+8 > uint64(len(loaded.MemoryImage)) {
++		slot := loaded.Bytes(rel.Offset)
++		if len(slot) < 8 {
+ 			continue
+ 		}
+-		val := binary.LittleEndian.Uint64(loaded.MemoryImage[rel.Offset : rel.Offset+8])
+-		addPtr(val, true)
++		addPtr(binary.LittleEndian.Uint64(slot), true)
+ 	}
+ 
+ 	// Dense RO-segment scan recovers function pointer tables (vtables, relro)
+@@ -94,15 +94,10 @@ func SeedEntryPoints(loaded *elfloader.LoadedELF, allSymbols bool) []uint64 {
+ 		if seg.Flags&elf.PF_W != 0 {
+ 			continue
+ 		}
+-		if seg.Memsz < 8 || seg.Vaddr+8 > uint64(len(loaded.MemoryImage)) {
+-			continue
+-		}
+-		end := seg.Vaddr + seg.Memsz
+-		if end > uint64(len(loaded.MemoryImage)) {
+-			end = uint64(len(loaded.MemoryImage))
+-		}
+-		for addr := seg.Vaddr; addr+8 <= end; addr += 8 {
+-			val := binary.LittleEndian.Uint64(loaded.MemoryImage[addr : addr+8])
++		data := loaded.Bytes(seg.Vaddr)
++		data = data[:min(uint64(len(data)), seg.Memsz)]
++		for ; len(data) >= 8; data = data[8:] {
++			val := binary.LittleEndian.Uint64(data)
+ 			if val&3 != 0 {
+ 				continue
+ 			}
+@@ -129,30 +124,28 @@ func codePointerEntry(loaded *elfloader.LoadedELF, addr uint64) bool {
+ 		if loaded.IsFuncEntry(addr) {
+ 			return true
+ 		}
+-		return loaded.InUnwindGap(addr) && looksLikeGapFuncStart(loaded.MemoryImage, addr)
++		return loaded.InUnwindGap(addr) && looksLikeGapFuncStart(loaded.Bytes(addr), addr)
+ 	}
+-	return looksLikeFuncStart(loaded.MemoryImage, addr)
++	return looksLikeFuncStart(loaded.Bytes(addr))
+ }
+ 
+ // looksLikeGapFuncStart is the entry test for an explicit pointer into the code between unwind
+ // extents: a prologue-like first instruction, or any valid one at the 16-byte alignment the
+ // compiler gives functions (a leaf can start with whatever its body needs, e.g. mov cl, [rdi+8]).
+-func looksLikeGapFuncStart(img []byte, addr uint64) bool {
++// code is the image from addr on.
++func looksLikeGapFuncStart(code []byte, addr uint64) bool {
+ 	if addr&15 != 0 {
+-		return looksLikeFuncStart(img, addr)
+-	}
+-	if addr >= uint64(len(img)) {
+-		return false
++		return looksLikeFuncStart(code)
+ 	}
+-	inst, err := x86asm.Decode(img[addr:], 64)
++	inst, err := x86asm.Decode(code, 64)
+ 	return err == nil && inst.Len != 0 && !isPrivileged(inst.Op)
+ }
+ 
+-func looksLikeFuncStart(img []byte, addr uint64) bool {
+-	if addr >= uint64(len(img)) || !prologueByte(img[addr]) {
++func looksLikeFuncStart(code []byte) bool {
++	if len(code) == 0 || !prologueByte(code[0]) {
+ 		return false
+ 	}
+-	inst, err := x86asm.Decode(img[addr:], 64)
++	inst, err := x86asm.Decode(code, 64)
+ 	if err != nil || inst.Len == 0 || isPrivileged(inst.Op) {
+ 		return false
+ 	}
+diff --git a/pkg/elfloader/loader.go b/pkg/elfloader/loader.go
+index 041f277..877fbf9 100644
+--- a/pkg/elfloader/loader.go
++++ b/pkg/elfloader/loader.go
+@@ -88,6 +88,12 @@ type Symbol struct {
+ 	Section elf.SectionIndex
+ }
+ 
++// The console's own ELF types for a position-independent executable and for a module.
++const (
++	etSCEDynExec elf.Type = 0xfe10
++	etSCEDynamic elf.Type = 0xfe18
++)
++
+ // LoadedELF holds the parsed ELF metadata and initial memory layout.
+ type LoadedELF struct {
+ 	Path         string
+@@ -135,6 +141,10 @@ type LoadedELF struct {
+ 
+ 	// MemoryImage holds the pre-mapped guest memory image with relative relocs applied.
+ 	MemoryImage []byte
++	// ImageBase is the guest address of MemoryImage[0]: 0 until Rebase.
++	ImageBase uint64
++	// Relocatable reports a position-independent program, which may run at any address.
++	Relocatable bool
+ 
+ 	// FuncBounds are half-open function extents from .eh_frame, sorted by Start.
+ 	FuncBounds []AddrRange
+@@ -209,6 +219,7 @@ func LoadELFBytes(data []byte) (*LoadedELF, error) {
+ 
+ 	loaded := &LoadedELF{
+ 		EntryPoint:   file.Entry,
++		Relocatable:  file.Type == elf.ET_DYN || file.Type == etSCEDynExec || file.Type == etSCEDynamic,
+ 		Sections:     make(map[string]*elf.Section),
+ 		SymbolByAddr: make(map[uint64]Symbol),
+ 		SymbolByName: make(map[string]Symbol),
+@@ -843,5 +854,5 @@ func (l *LoadedELF) InExecutable(addr uint64) bool {
+ 
+ // ContainsVA reports whether addr is inside the loaded memory image.
+ func (l *LoadedELF) ContainsVA(addr uint64) bool {
+-	return l != nil && addr < uint64(len(l.MemoryImage))
++	return l != nil && addr >= l.ImageBase && addr-l.ImageBase < uint64(len(l.MemoryImage))
+ }
+diff --git a/pkg/elfloader/modules.go b/pkg/elfloader/modules.go
+index 3592668..e3a07ec 100644
+--- a/pkg/elfloader/modules.go
++++ b/pkg/elfloader/modules.go
+@@ -304,6 +304,59 @@ func (l *LoadedELF) ApplyBias(delta uint64) error {
+ 		copy(newImg[l.MinVAddr+delta:l.MaxVAddr+delta], l.MemoryImage[l.MinVAddr:l.MaxVAddr])
+ 	}
+ 
++	l.shiftAddresses(delta)
++	l.SymbolByAddr = make(map[uint64]Symbol, len(l.Symbols))
++	l.SymbolByName = make(map[string]Symbol, len(l.Symbols))
++	for _, sym := range l.Symbols {
++		if sym.Name != "" {
++			l.SymbolByName[sym.Name] = sym
++		}
++		if sym.Address != 0 {
++			l.SymbolByAddr[sym.Address] = sym
++		}
++	}
++	l.MemoryImage = newImg
++
++	for _, seg := range l.Segments {
++		end := seg.Vaddr + seg.Memsz
++		if end > uint64(len(l.MemoryImage)) {
++			end = uint64(len(l.MemoryImage))
++		}
++		if seg.Vaddr < end {
++			seg.Data = l.MemoryImage[seg.Vaddr:end]
++		} else {
++			seg.Data = nil
++		}
++	}
++
++	for i := range l.Relocations {
++		rel := &l.Relocations[i]
++		switch rel.Type {
++		case R_X86_64_RELATIVE:
++			if rel.Offset+8 <= uint64(len(l.MemoryImage)) {
++				binary.LittleEndian.PutUint64(l.MemoryImage[rel.Offset:rel.Offset+8], uint64(rel.Addend)+delta)
++			}
++		case R_X86_64_JUMP_SLOT:
++			if rel.PltAddr != 0 && rel.Offset+8 <= uint64(len(l.MemoryImage)) {
++				binary.LittleEndian.PutUint64(l.MemoryImage[rel.Offset:rel.Offset+8], rel.PltAddr)
++			}
++		case R_X86_64_64, R_X86_64_GLOB_DAT:
++			if l.HostDataAddr != 0 && bindHostDataSlot(l.MemoryImage, l.HostDataAddr, rel.Offset, rel.SymName, rel.Addend) {
++				// Points into the shifted host data page.
++			} else if int(rel.SymIdx) < len(l.DynSymbols) {
++				sym := l.DynSymbols[rel.SymIdx]
++				if sym.Address != 0 && rel.Offset+8 <= uint64(len(l.MemoryImage)) {
++					binary.LittleEndian.PutUint64(l.MemoryImage[rel.Offset:rel.Offset+8], sym.Address+uint64(rel.Addend))
++				}
++			}
++		}
++	}
++	return nil
++}
++
++// shiftAddresses adds delta to every address kept beside the image, except in the symbol maps. The
++// image itself is unchanged.
++func (l *LoadedELF) shiftAddresses(delta uint64) {
+ 	shift := func(addr uint64) uint64 {
+ 		if addr == 0 {
+ 			return 0
+@@ -321,21 +374,11 @@ func (l *LoadedELF) ApplyBias(delta uint64) error {
+ 	}
+ 	l.Seg0Addr = shift(l.Seg0Addr)
+ 	l.TLSVaddr = shift(l.TLSVaddr)
++	l.ProcParamAddr = shift(l.ProcParamAddr)
+ 	l.EHFrameHdrAddr = shift(l.EHFrameHdrAddr)
+ 	l.EHFrameAddr = shift(l.EHFrameAddr)
+-	l.MemoryImage = newImg
+-
+ 	for _, seg := range l.Segments {
+ 		seg.Vaddr += delta
+-		end := seg.Vaddr + seg.Memsz
+-		if end > uint64(len(l.MemoryImage)) {
+-			end = uint64(len(l.MemoryImage))
+-		}
+-		if seg.Vaddr < end {
+-			seg.Data = l.MemoryImage[seg.Vaddr:end]
+-		} else {
+-			seg.Data = nil
+-		}
+ 	}
+ 	for i := range l.ExecRanges {
+ 		l.ExecRanges[i].Start += delta
+@@ -363,16 +406,6 @@ func (l *LoadedELF) ApplyBias(delta uint64) error {
+ 			l.Symbols[i].Address += delta
+ 		}
+ 	}
+-	l.SymbolByAddr = make(map[uint64]Symbol, len(l.Symbols))
+-	l.SymbolByName = make(map[string]Symbol, len(l.Symbols))
+-	for _, sym := range l.Symbols {
+-		if sym.Name != "" {
+-			l.SymbolByName[sym.Name] = sym
+-		}
+-		if sym.Address != 0 {
+-			l.SymbolByAddr[sym.Address] = sym
+-		}
+-	}
+ 	for i := range l.DynSymbols {
+ 		if l.DynSymbols[i].Address != 0 && l.DynSymbols[i].Type != elf.STT_TLS {
+ 			l.DynSymbols[i].Address += delta
+@@ -385,32 +418,11 @@ func (l *LoadedELF) ApplyBias(delta uint64) error {
+ 	}
+ 
+ 	for i := range l.Relocations {
+-		rel := &l.Relocations[i]
+-		rel.Offset += delta
+-		if rel.PltAddr != 0 {
+-			rel.PltAddr += delta
+-		}
+-		switch rel.Type {
+-		case R_X86_64_RELATIVE:
+-			if rel.Offset+8 <= uint64(len(l.MemoryImage)) {
+-				binary.LittleEndian.PutUint64(l.MemoryImage[rel.Offset:rel.Offset+8], uint64(rel.Addend)+delta)
+-			}
+-		case R_X86_64_JUMP_SLOT:
+-			if rel.PltAddr != 0 && rel.Offset+8 <= uint64(len(l.MemoryImage)) {
+-				binary.LittleEndian.PutUint64(l.MemoryImage[rel.Offset:rel.Offset+8], rel.PltAddr)
+-			}
+-		case R_X86_64_64, R_X86_64_GLOB_DAT:
+-			if l.HostDataAddr != 0 && bindHostDataSlot(l.MemoryImage, l.HostDataAddr, rel.Offset, rel.SymName, rel.Addend) {
+-				// Points into the shifted host data page.
+-			} else if int(rel.SymIdx) < len(l.DynSymbols) {
+-				sym := l.DynSymbols[rel.SymIdx]
+-				if sym.Address != 0 && rel.Offset+8 <= uint64(len(l.MemoryImage)) {
+-					binary.LittleEndian.PutUint64(l.MemoryImage[rel.Offset:rel.Offset+8], sym.Address+uint64(rel.Addend))
+-				}
+-			}
++		l.Relocations[i].Offset += delta
++		if l.Relocations[i].PltAddr != 0 {
++			l.Relocations[i].PltAddr += delta
+ 		}
+ 	}
+-	return nil
+ }
+ 
+ // MergeImages copies src's mapped bytes and metadata into dst. The caller must
+diff --git a/pkg/elfloader/rebase.go b/pkg/elfloader/rebase.go
+new file mode 100644
+index 0000000..ce335dc
+--- /dev/null
++++ b/pkg/elfloader/rebase.go
+@@ -0,0 +1,85 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++package elfloader
++
++import (
++	"debug/elf"
++	"encoding/binary"
++	"fmt"
++)
++
++// Rebase moves a completely linked program (modules merged, TLS laid out, imports bound) up by delta
++// bytes, as the console's kernel does with an executable it loads. Every address in l and every
++// pointer the relocations name changes; MemoryImage keeps its size and starts at ImageBase.
++//
++// An app on an iPhone gets one window of address space that has to hold the program and the
++// addresses games ask for from 64 GiB on, so the program has to be close to them.
++func (l *LoadedELF) Rebase(delta uint64) error {
++	if delta == 0 {
++		return nil
++	}
++	if l.ImageBase != 0 {
++		return fmt.Errorf("the program is already at 0x%x", l.ImageBase)
++	}
++	if delta%0x10000 != 0 {
++		return fmt.Errorf("0x%x is no load address", delta)
++	}
++	if !l.Relocatable {
++		return fmt.Errorf("the program is linked for a fixed address")
++	}
++	// A slot named by two relocations holds one pointer.
++	done := make(map[uint64]struct{}, len(l.Relocations))
++	for i := range l.Relocations {
++		rel := &l.Relocations[i]
++		switch rel.Type {
++		case R_X86_64_RELATIVE, R_X86_64_JUMP_SLOT, R_X86_64_GLOB_DAT, R_X86_64_64:
++		default:
++			continue
++		}
++		if _, ok := done[rel.Offset]; ok || rel.Offset+8 > uint64(len(l.MemoryImage)) {
++			continue
++		}
++		done[rel.Offset] = struct{}{}
++		slot := l.MemoryImage[rel.Offset : rel.Offset+8]
++		// A symbol's slot without a value is a null pointer. A relative one of 0 is the start of the image.
++		if v := binary.LittleEndian.Uint64(slot); v != 0 || rel.Type == R_X86_64_RELATIVE {
++			binary.LittleEndian.PutUint64(slot, v+delta)
++		}
++	}
++	l.shiftAddresses(delta)
++	// The maps keep their choice among symbols of one name or address. A thread-local symbol's value
++	// is an offset, not an address.
++	moved := func(sym Symbol) Symbol {
++		if sym.Address != 0 && sym.Type != elf.STT_TLS {
++			sym.Address += delta
++		}
++		return sym
++	}
++	byAddr := make(map[uint64]Symbol, len(l.SymbolByAddr))
++	for _, sym := range l.SymbolByAddr {
++		sym = moved(sym)
++		byAddr[sym.Address] = sym
++	}
++	l.SymbolByAddr = byAddr
++	for name, sym := range l.SymbolByName {
++		l.SymbolByName[name] = moved(sym)
++	}
++	for _, sec := range l.Sections {
++		if sec.Flags&elf.SHF_ALLOC != 0 {
++			sec.Addr += delta
++		}
++	}
++	for i := range l.TLSModules {
++		l.TLSModules[i].Vaddr += delta
++	}
++	l.ImageBase = delta
++	return nil
++}
++
++// Bytes returns the image from addr to its end, or nil when addr is outside it.
++func (l *LoadedELF) Bytes(addr uint64) []byte {
++	if !l.ContainsVA(addr) {
++		return nil
++	}
++	return l.MemoryImage[addr-l.ImageBase:]
++}
 diff --git a/pkg/emitter/asm_emitter.go b/pkg/emitter/asm_emitter.go
 index a7de9d9..22edf3c 100644
 --- a/pkg/emitter/asm_emitter.go
@@ -7222,6 +7718,19 @@ index a7de9d9..22edf3c 100644
  	}
  	hostNames := []string{"libc.prx", "libSceLibcInternal.prx", "libkernel.prx", "libSceFios2.prx"}
  	for _, name := range hostNames {
+diff --git a/pkg/emitter/bloodborne_patch.go b/pkg/emitter/bloodborne_patch.go
+index ee6735b..9e16f76 100644
+--- a/pkg/emitter/bloodborne_patch.go
++++ b/pkg/emitter/bloodborne_patch.go
+@@ -48,7 +48,7 @@ var bloodborne109Patches = []bbBytePatch{
+ // isBloodborne109 reports whether loaded matches the Bloodborne v1.09 guest image at all
+ // 19 frame-pacing instruction sites.
+ func isBloodborne109(loaded *elfloader.LoadedELF) bool {
+-	if loaded == nil || len(loaded.MemoryImage) == 0 {
++	if loaded == nil || len(loaded.MemoryImage) == 0 || loaded.ImageBase != 0 {
+ 		return false
+ 	}
+ 	img := loaded.MemoryImage
 diff --git a/pkg/emitter/companion.go b/pkg/emitter/companion.go
 new file mode 100644
 index 0000000..0ca8925
@@ -7309,10 +7818,10 @@ index 0000000..0ca8925
 +}
 diff --git a/pkg/emitter/program.go b/pkg/emitter/program.go
 new file mode 100644
-index 0000000..1071ebb
+index 0000000..ed03845
 --- /dev/null
 +++ b/pkg/emitter/program.go
-@@ -0,0 +1,245 @@
+@@ -0,0 +1,279 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
 +package emitter
@@ -7443,6 +7952,40 @@ index 0000000..1071ebb
 +	return nil
 +}
 +
++// ProgramBase is where a title translated on the device is placed, if it may be moved. Games ask for
++// memory at fixed addresses from 64 GiB on, and an iPhone app may get no more than 6 GiB of address
++// space in one piece. The Last of Us puts 2588 MiB at 64 GiB and 2000 MiB at 68 GiB; the program goes
++// into the gap between the two, with its stack and small allocations.
++const ProgramBase = 0x10A8000000
++
++// Rebase moves the linked program, its modules and its bound imports up by delta bytes.
++func Rebase(loaded *elfloader.LoadedELF, modules []GuestModule, bindings []elfloader.ImportBinding, delta uint64) error {
++	if err := loaded.Rebase(delta); err != nil {
++		return err
++	}
++	move := func(addrs ...*uint64) {
++		for _, a := range addrs {
++			if *a != 0 {
++				*a += delta
++			}
++		}
++	}
++	for i := range modules {
++		m := &modules[i] // its segments are the program's own
++		move(&m.StartAddr, &m.EndAddr, &m.Seg0Addr, &m.EHFrameHdrAddr, &m.EHFrameAddr)
++		for k := range m.Init {
++			move(&m.Init[k])
++		}
++		for k := range m.Exports {
++			move(&m.Exports[k].Address)
++		}
++	}
++	for i := range bindings {
++		move(&bindings[i].Value)
++	}
++	return nil
++}
++
 +type segment struct{ addr, size, prot uint64 }
 +
 +func segmentsOf(segs []*elfloader.Segment) []segment {
@@ -7454,7 +7997,7 @@ index 0000000..1071ebb
 +}
 +
 +// setupMagic starts setup.bin; the last byte is the version of the format.
-+const setupMagic = 0x0153304354495254
++const setupMagic = 0x0253304354495254
 +
 +// setupData lists the calls of a compiled build's main.c and guest_modules.c, in their order. All
 +// numbers have 8 bytes; a string is its length, its bytes, a zero byte and padding to 8 bytes.
@@ -7473,7 +8016,7 @@ index 0000000..1071ebb
 +		num(uint64(len(s)))
 +		out = append(append(out, s...), make([]byte, 8-len(s)%8)...)
 +	}
-+	num(setupMagic, entry, e.elf.ProcParamAddr, e.elf.HostDataSymbolAddr("_sigintr"))
++	num(setupMagic, e.elf.ImageBase, entry, e.elf.ProcParamAddr, e.elf.HostDataSymbolAddr("_sigintr"))
 +	num(uint64(len(e.elf.TLSModules)))
 +	for _, m := range e.elf.TLSModules {
 +		num(uint64(m.ID), m.Vaddr, m.Filesz, m.Memsz, m.Align, m.Offset)
@@ -7671,6 +8214,102 @@ index 0000000..e720beb
 +		t.Errorf("only %d helper calls found", seen)
 +	}
 +}
+diff --git a/pkg/emitter/rebase_test.go b/pkg/emitter/rebase_test.go
+new file mode 100644
+index 0000000..7ed88ae
+--- /dev/null
++++ b/pkg/emitter/rebase_test.go
+@@ -0,0 +1,90 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++package emitter
++
++import (
++	"encoding/binary"
++	"maps"
++	"slices"
++	"testing"
++
++	"ps4-recomp/pkg/disasm"
++	"ps4-recomp/pkg/elfloader"
++)
++
++// A moved program has the same functions, pointers and modules as before, all of them moved.
++func TestRebase(t *testing.T) {
++	type state struct {
++		elf      *elfloader.LoadedELF
++		bindings []elfloader.ImportBinding
++		funcs    []uint64
++	}
++	link := func(delta uint64) state {
++		loaded, err := elfloader.LoadELF("../../hello_world.elf")
++		if err != nil {
++			t.Fatal(err)
++		}
++		bindings := ResolveImports(loaded, nil)
++		elfloader.ApplyImportBindings(loaded, bindings)
++		if err := Rebase(loaded, nil, bindings, delta); err != nil {
++			t.Fatal(err)
++		}
++		d, err := disasm.NewDisassembler(loaded)
++		if err != nil {
++			t.Fatal(err)
++		}
++		found, err := d.DiscoverReachable(disasm.SeedEntryPoints(loaded, false), nil)
++		if err != nil {
++			t.Fatal(err)
++		}
++		s := state{loaded, bindings, nil}
++		for _, f := range found {
++			s.funcs = append(s.funcs, f.Addr)
++		}
++		return s
++	}
++	a, b := link(0), link(ProgramBase)
++	if len(a.funcs) < 100 || len(a.funcs) != len(b.funcs) {
++		t.Fatalf("%d functions, %d after the move", len(a.funcs), len(b.funcs))
++	}
++	for i := range a.funcs {
++		if a.funcs[i]+ProgramBase != b.funcs[i] {
++			t.Fatalf("function 0x%x is at 0x%x", a.funcs[i], b.funcs[i])
++		}
++	}
++	if len(a.elf.MemoryImage) != len(b.elf.MemoryImage) || b.elf.EntryPoint != a.elf.EntryPoint+ProgramBase {
++		t.Fatalf("image of 0x%x bytes, entry 0x%x", len(b.elf.MemoryImage), b.elf.EntryPoint)
++	}
++	// The image differs in the relocated slots only, each by the distance.
++	slots := map[uint64]bool{}
++	for _, rel := range a.elf.Relocations {
++		slots[rel.Offset] = true
++	}
++	moved := 0
++	image := slices.Clone(b.elf.MemoryImage)
++	for _, off := range slices.Sorted(maps.Keys(slots)) {
++		was, is := binary.LittleEndian.Uint64(a.elf.MemoryImage[off:]), binary.LittleEndian.Uint64(image[off:])
++		if is != was {
++			if is != was+ProgramBase {
++				t.Fatalf("slot 0x%x: 0x%x became 0x%x", off, was, is)
++			}
++			moved++
++			binary.LittleEndian.PutUint64(image[off:], was)
++		}
++	}
++	if moved == 0 || !slices.Equal(image, a.elf.MemoryImage) {
++		t.Fatalf("%d slots moved; the rest of the image must not change", moved)
++	}
++	for i := range a.bindings {
++		if was, is := a.bindings[i].Value, b.bindings[i].Value; is != was+ProgramBase && (was != 0 || is != 0) {
++			t.Fatalf("binding %d: 0x%x became 0x%x", i, was, is)
++		}
++	}
++	if err := b.elf.Rebase(0x10000); err == nil {
++		t.Error("a program was moved twice")
++	}
++	a.elf.Relocatable = false
++	if err := a.elf.Rebase(ProgramBase); err == nil {
++		t.Error("a program linked for a fixed address was moved")
++	}
++}
 diff --git a/pkg/hosttest/testdata/present_pace/main.c b/pkg/hosttest/testdata/present_pace/main.c
 index 4e0957b..9147bb9 100644
 --- a/pkg/hosttest/testdata/present_pace/main.c
@@ -7777,10 +8416,10 @@ index 3a612bf..a42e05c 100644
  				"    cmeq v22.2d, v23.2d, #0",
 diff --git a/pkg/runtime/core/recomp_program.c b/pkg/runtime/core/recomp_program.c
 new file mode 100644
-index 0000000..817d59b
+index 0000000..aea65e3
 --- /dev/null
 +++ b/pkg/runtime/core/recomp_program.c
-@@ -0,0 +1,349 @@
+@@ -0,0 +1,355 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +#include "recomp_program.h"
 +#include "ps4_sysmodule.h"
@@ -7869,6 +8508,10 @@ index 0000000..817d59b
 +  size_t size = sizeof(info);
 +  int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, getpid()};
 +  return sysctl(mib, 4, &info, &size, NULL, 0) == 0 && (info.kp_proc.p_flag & P_TRACED);
++}
++
++void recomp_release_debugger(void) {
++  if (!on_mac() && debugger_attached()) debugger_detach();
 +}
 +
 +// Returns executable memory. *writable is its writable mapping, or NULL: then the memory itself is
@@ -7987,7 +8630,7 @@ index 0000000..817d59b
 +}
 +
 +// ---- setup.bin (AsmEmitter.setupData in pkg/emitter/program.go) --------------------------
-+#define SETUP_MAGIC 0x0153304354495254ULL
++#define SETUP_MAGIC 0x0253304354495254ULL
 +
 +typedef struct Reader {
 +  const uint8_t *at, *end;
@@ -8082,6 +8725,7 @@ index 0000000..817d59b
 +  if (!recomp_load_program(path, symbols, count, error, error_size)) return false;
 +
 +  // The order of the calls is that of a compiled build's main.c and guest_modules.c.
++  const uint64_t image_base = next(&r);
 +  const uint64_t entry = next(&r), process_param = next(&r), sigintr = next(&r);
 +  const uint64_t tls_count = next_count(&r, 48);
 +  RecompTlsModule *tls = calloc(tls_count + 1, sizeof(*tls));
@@ -8119,8 +8763,9 @@ index 0000000..817d59b
 +  char name[] = "/app0/eboot.bin";
 +  char *argv[] = {name, NULL};
 +  snprintf(path, sizeof(path), "%s/guest_image.bin", dir);
++  recomp_set_image_base(image_base);
 +  GuestContext *ctx = recomp_init_runtime_file(path, 0, name);
-+  if (!ctx) return fail(error, error_size, "The game's memory cannot be set up", NULL);
++  if (!ctx) return fail(error, error_size, "The game's memory cannot be set up", *recomp_memory_error() ? recomp_memory_error() : NULL);
 +  recomp_init_tls_modules(ctx, tls_count ? tls : NULL, tls_count);
 +  recomp_init_process_param(ctx, process_param);
 +  if (sigintr) ps4_signal_set_sigintr_addr(sigintr);
@@ -8132,10 +8777,10 @@ index 0000000..817d59b
 +}
 diff --git a/pkg/runtime/core/recomp_program.h b/pkg/runtime/core/recomp_program.h
 new file mode 100644
-index 0000000..da8528a
+index 0000000..eb4e071
 --- /dev/null
 +++ b/pkg/runtime/core/recomp_program.h
-@@ -0,0 +1,38 @@
+@@ -0,0 +1,42 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +// Loads recompiled code that was assembled on this device (pkg/a64asm) instead of being linked
 +// into the app. The process must be allowed to make code executable (JIT).
@@ -8158,6 +8803,10 @@ index 0000000..da8528a
 +// Whether this process may make code executable now (an iPhone needs JIT enabled for the app).
 +bool recomp_can_run_programs(void);
 +
++// Lets go of the debugger that waits to prepare memory, if one still does: when a program did not
++// start, nothing else would send it away.
++void recomp_release_debugger(void);
++
 +// Loads the program file and registers its functions and resume points. symbols is sorted by name
 +// (strcmp). Call it once, before guest code runs. On failure *error says why, and nothing runs.
 +bool recomp_load_program(const char *path, const RecompHostSymbol *symbols, size_t count, char *error, size_t error_size);
@@ -8175,10 +8824,348 @@ index 0000000..da8528a
 +#endif
 +#endif
 diff --git a/pkg/runtime/core/recomp_runtime.c b/pkg/runtime/core/recomp_runtime.c
-index 5fb1091..cb2f611 100644
+index 5fb1091..3668ff1 100644
 --- a/pkg/runtime/core/recomp_runtime.c
 +++ b/pkg/runtime/core/recomp_runtime.c
-@@ -967,8 +967,17 @@ void recomp_dispatch_external(GuestContext *ctx, uint64_t target) {
+@@ -18,6 +18,8 @@
+ #include <libgen.h>
+ #include <fcntl.h>
+ #include <mach-o/dyld.h>
++#include <mach/mach.h>
++#include <mach/mach_vm.h>
+ #include <spawn.h>
+ #endif
+ #if defined(__arm64__) || defined(__aarch64__)
+@@ -161,7 +163,7 @@ static void crash_handler(int sig, siginfo_t *si, void *ucontext) {
+       }
+       fprintf(stderr, "\nGuest RBP chain:");
+       uint64_t bp = g_current_ctx->rbp;
+-      for (int k = 0; k < 16 && bp && bp + 16 <= g_current_ctx->mem_size; k++) {
++      for (int k = 0; k < 16 && bp && bp >= recomp_guest_start() && bp + 16 <= g_current_ctx->mem_size; k++) {
+         fprintf(stderr, " %llx", (unsigned long long)*(uint64_t *)(g_current_ctx->mem_base + bp + 8));
+         bp = *(uint64_t *)(g_current_ctx->mem_base + bp);
+       }
+@@ -370,6 +372,158 @@ void recomp_install_crash_handler(void) {
+   sigaction(SIGILL, &sa, NULL);
+ }
+ 
++// ---- The guest address space on the host -------------------------------------------------
++// Guest address a is at host mem_base + a. A Mac maps every guest address from 0 on. An iPhone app has
++// no room for that: its address space ends at 512 GiB and only the last 64 GiB can hold a mapping of
++// some size (64 to 448 GiB belong to the GPU). There the window starts at the first address games ask
++// for, and the program was translated to run in a gap between those addresses (ProgramBase in
++// pkg/emitter). An app signed without com.apple.developer.kernel.extended-virtual-addressing, which
++// free developer accounts do not get, has only 6 GiB there: the compact window. It ends at 70 GiB, and
++// what a game asks for beyond it goes into the gap too.
++#define GIB (1ULL << 30)
++#define MIB (1ULL << 20)
++#define USER_AREA (64 * GIB)         // games map memory at fixed addresses from here on
++#define GPU_WINDOW (64ULL << 20)     // no-copy GPU buffers start at multiples of this
++#define IPHONE_FREE_AREA (448 * GIB) // where the search for the window starts
++
++static uint64_t s_image_base;            // guest address of the program
++static uint64_t s_low_limit = 32 * GIB;  // end of the area for the program, its stack and small allocations
++static bool s_compact;                   // the guest addresses end at 70 GiB
++static uint64_t s_given_from, s_given_to; // guest addresses that are not the game's but Metal's and the app's
++static uint64_t s_guest_start;           // lowest guest address that is mapped
++static void *s_reserved;
++static size_t s_reserved_size;
++static char s_memory_error[160];
++
++void recomp_set_image_base(uint64_t base) { s_image_base = base; }
++const char *recomp_memory_error(void) { return s_memory_error; }
++uint64_t recomp_guest_start(void) { return s_guest_start; }
++
++// Maps guest [start, end) and returns mem_base, or NULL. HLE modules tell host pointers from guest
++// addresses by range ([mem_base, mem_base + end) vs. [0, end)), so the mapping must lie above every
++// guest address.
++static uint8_t *map_guest(uint64_t start, uint64_t end, uint64_t hint, uint64_t slack) {
++  const size_t size = end - start + slack;
++  void *p = mmap((void *)(uintptr_t)hint, size, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
++  if (p == MAP_FAILED) return NULL;
++  const uintptr_t at = start ? ((uintptr_t)p + GPU_WINDOW - 1) & ~(uintptr_t)(GPU_WINDOW - 1) : (uintptr_t)p;
++  if (at < end || at - (uintptr_t)p > slack) {
++    munmap(p, size);
++    errno = EADDRNOTAVAIL;
++    return NULL;
++  }
++  s_reserved = p;
++  s_reserved_size = size;
++  s_guest_start = start;
++  return (uint8_t *)(at - start);
++}
++
++// The largest mapping this process gets, in GiB, for the message below.
++static unsigned largest_mapping(void **at) {
++  unsigned low = 0, high = 2048;
++  while (high - low > 1) {
++    const unsigned mid = (low + high) / 2;
++    void *p = mmap(NULL, mid * GIB, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
++    if (p == MAP_FAILED) {
++      high = mid;
++    } else {
++      munmap(p, mid * GIB);
++      *at = p;
++      low = mid;
++    }
++  }
++  return low;
++}
++
++// Free addresses of this process in MiB, outside of what is mapped.
++static unsigned free_addresses(void) {
++#if defined(__APPLE__)
++  task_vm_info_data_t info;
++  mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
++  if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&info, &count) != KERN_SUCCESS) return 0;
++  uint64_t free = 0, at = info.min_address;
++  while (at < info.max_address) {
++    mach_vm_address_t next = at;
++    mach_vm_size_t size = 0;
++    vm_region_basic_info_data_64_t region;
++    mach_msg_type_number_t n = VM_REGION_BASIC_INFO_COUNT_64;
++    mach_port_t object = MACH_PORT_NULL;
++    if (mach_vm_region(mach_task_self(), &next, &size, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&region, &n, &object) != KERN_SUCCESS) {
++      next = info.max_address;
++      size = 0;
++    }
++    if (next > at) free += next - at;
++    if (!size) break;
++    at = next + size;
++  }
++  return (unsigned)(free / MIB);
++#else
++  return 0;
++#endif
++}
++
++static uint8_t *reserve_guest(size_t *guest_size) {
++  // PS4_GUEST_WINDOW=1 uses the iPhone's layout on a Mac, for tests; 2 the compact one.
++  const char *window = getenv("PS4_GUEST_WINDOW");
++  const int layout = window ? atoi(window) : 0;
++  s_compact = false;
++  s_given_from = s_given_to = 0;
++  uint8_t *base = layout ? NULL : map_guest(0, *guest_size, *guest_size, 0);
++  if (base) return base;
++  if (s_image_base) {
++    const uint64_t start = s_image_base < USER_AREA ? s_image_base : USER_AREA;
++    // Not all of the free area: Metal and the app need some of it too.
++    static const unsigned ends[] = {96, 88, 80, 76, 74};
++    const size_t count = sizeof(ends) / sizeof(*ends);
++    for (size_t i = 0; layout != 2 && i < count; i++) {
++      base = map_guest(start, ends[i] * GIB, IPHONE_FREE_AREA, GPU_WINDOW);
++      if (!base) continue;
++      void *rest = mmap(NULL, 4 * GIB, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
++      if (rest != MAP_FAILED) {
++        munmap(rest, 4 * GIB);
++      } else if (i + 1 < count) {
++        munmap(s_reserved, s_reserved_size);
++        continue;
++      }
++      *guest_size = ends[i] * GIB;
++      return base;
++    }
++    // The second end leaves out the last addresses that no game is known to ask for.
++    // First without room for the alignment: 6 GiB from 448 GiB on are aligned, and there may be no more.
++    static const uint64_t compact[] = {70 * GIB, 70 * GIB - 32 * MIB};
++    for (size_t i = 0; s_image_base >= USER_AREA && i < 4; i++) {
++      base = map_guest(start, compact[i % 2], IPHONE_FREE_AREA, i < 2 ? 0 : GPU_WINDOW);
++      if (!base) continue;
++      s_compact = true;
++      *guest_size = compact[i % 2];
++      return base;
++    }
++  }
++  const int error = errno;
++  void *largest = NULL;
++  const unsigned gib = largest_mapping(&largest);
++  snprintf(s_memory_error, sizeof(s_memory_error), "the system gives this app %u GB of address space in one piece, the game needs %u GB (%s)",
++           gib, 6u, strerror(error));
++  fprintf(stderr, "[ps4-recomp] guest memory: %s; that piece is at %p, %u MiB are free in all\n", s_memory_error, largest, free_addresses());
++  return NULL;
++}
++
++static void vm_extent_append(GuestContext *ctx, uint64_t start, uint64_t end, bool free, const char *name) {
++  if (start >= end) return;
++  GuestVMExtent *e = (GuestVMExtent *)calloc(1, sizeof(GuestVMExtent));
++  if (!e) return;
++  e->addr = start;
++  e->size = end - start;
++  e->is_free = free;
++  e->prot = free ? 0 : PROT_READ | PROT_WRITE;
++  strncpy(e->name, name, sizeof(e->name) - 1);
++  GuestVMExtent *tail = ctx->vm_extents;
++  while (tail && tail->next) tail = tail->next;
++  e->prev = tail;
++  if (tail) tail->next = e;
++  else ctx->vm_extents = e;
++}
++
+ GuestContext *recomp_init_runtime(size_t guest_mem_sz, const uint8_t *elf_image,
+                                   size_t image_size, const char *prog_name) {
+   GuestContext *ctx = (GuestContext *)calloc(1, sizeof(GuestContext));
+@@ -404,41 +558,31 @@ GuestContext *recomp_init_runtime(size_t guest_mem_sz, const uint8_t *elf_image,
+     guest_mem_sz = 0x20000000000ULL; // 2 TB virtual address space (2048 GB)
+   }
+ 
+-  if (image_size > 0 && guest_mem_sz < image_size + 0x20000ULL) {
+-    guest_mem_sz = image_size + 0x20000ULL;
++  if (image_size > 0 && guest_mem_sz < s_image_base + image_size + 0x20000ULL) {
++    guest_mem_sz = s_image_base + image_size + 0x20000ULL;
+   }
+ 
+-  // HLE modules tell host pointers from guest addresses by range ([mem_base, mem_base + size)
+-  // vs. [0, size)), so the host mapping must lie above every guest address.
+-  uint8_t *mem = (uint8_t *)mmap((void *)(uintptr_t)guest_mem_sz, guest_mem_sz, PROT_READ | PROT_WRITE,
+-                                 MAP_ANON | MAP_PRIVATE, -1, 0);
+-  if (mem == MAP_FAILED) {
+-    perror("mmap guest memory");
+-    free(ctx);
+-    return NULL;
+-  }
+-  if ((uintptr_t)mem < guest_mem_sz) {
+-    fprintf(stderr, "[ps4-recomp] guest memory at host %p overlaps guest addresses below 0x%llx\n",
+-            (void *)mem, (unsigned long long)guest_mem_sz);
+-    munmap(mem, guest_mem_sz);
++  uint8_t *mem = reserve_guest(&guest_mem_sz);
++  if (!mem) {
+     free(ctx);
+     return NULL;
+   }
+ 
+   ctx->mem_base = mem;
+   ctx->mem_size = guest_mem_sz;
+-  fprintf(stderr, "[ps4-recomp] guest memory at host %p (0x%llx bytes)\n", (void *)mem,
+-          (unsigned long long)guest_mem_sz);
++  fprintf(stderr, "[ps4-recomp] guest memory at host %p (guest 0x%llx to 0x%llx%s), %u MiB of addresses left\n",
++          (void *)(mem + s_guest_start), (unsigned long long)s_guest_start, (unsigned long long)guest_mem_sz,
++          s_compact ? ", compact" : "", free_addresses());
+ 
+   ctx->fpu_cw = 0x037F; // Standard x87 control word default
+ 
+   // Copy initial ELF memory image if provided
+   if (elf_image && image_size > 0) {
+-    memcpy(ctx->mem_base, elf_image, image_size);
++    memcpy(ctx->mem_base + s_image_base, elf_image, image_size);
+   }
+ 
+   // Dynamic memory layout positioning relative to image boundary:
+-  uint64_t image_end = (image_size + 0xFFFFULL) & ~0xFFFFULL;
++  uint64_t image_end = (s_image_base + image_size + 0xFFFFULL) & ~0xFFFFULL;
+   if (image_end < 0x10000ULL) {
+     image_end = 0x10000ULL;
+   }
+@@ -488,8 +632,17 @@ GuestContext *recomp_init_runtime(size_t guest_mem_sz, const uint8_t *elf_image,
+   // Set up initial free VM extent for heap
+   // In PS4, system managed / flexible memory is below 32 GB (0x800000000ULL),
+   // and user memory pools start at 64 GB (0x1000000000ULL).
+-  // Keep dynamic heap and main thread stack inside the lower 32 GB window.
+-  uint64_t low_mem_limit = 0x800000000ULL; // 32 GB PS4 system memory boundary
++  // Keep dynamic heap and main thread stack inside the lower 32 GB window, or between a program that
++  // was moved and the user memory.
++  // A program that was moved has up to the next multiple of 4 GiB. The compact window gives the end of
++  // that to Metal and the app, which have few addresses left there.
++  s_low_limit = s_image_base ? (s_image_base + 4 * GIB - 1) / (4 * GIB) * (4 * GIB) : 32 * GIB;
++  if (s_compact) {
++    const uint64_t give = 384 * MIB;
++    munmap(ctx->mem_base + s_low_limit - give, give);
++    s_low_limit -= give;
++  }
++  uint64_t low_mem_limit = s_low_limit;
+   if (low_mem_limit > guest_mem_sz) {
+     low_mem_limit = guest_mem_sz;
+   }
+@@ -497,32 +650,19 @@ GuestContext *recomp_init_runtime(size_t guest_mem_sz, const uint8_t *elf_image,
+                              ? (low_mem_limit - (64ULL * 1024 * 1024))
+                              : low_mem_limit;
+   uint64_t heap_start = (ctx->heap_ptr + 4095ULL) & ~4095ULL;
+-  if (heap_start < stack_floor) {
+-    GuestVMExtent *root = (GuestVMExtent *)calloc(1, sizeof(GuestVMExtent));
+-    root->addr = heap_start;
+-    root->size = stack_floor - heap_start;
+-    root->is_free = true;
+-    ctx->vm_extents = root;
+-  }
+-
+-  // Also register the user pool area [0x1000000000 .. guest_mem_sz) as free
+-  // extents
+-  if (guest_mem_sz > 0x1000000000ULL) {
+-    GuestVMExtent *pool_extent =
+-        (GuestVMExtent *)calloc(1, sizeof(GuestVMExtent));
+-    pool_extent->addr = 0x1000000000ULL;
+-    pool_extent->size = guest_mem_sz - 0x1000000000ULL;
+-    pool_extent->is_free = true;
+-    GuestVMExtent *tail = ctx->vm_extents;
+-    while (tail && tail->next)
+-      tail = tail->next;
+-    if (tail) {
+-      tail->next = pool_extent;
+-      pool_extent->prev = tail;
+-    } else {
+-      ctx->vm_extents = pool_extent;
+-    }
+-  }
++  // The extents in the order of their addresses. The user pool area [0x1000000000 .. guest_mem_sz) is
++  // around the program, if that is in there.
++  const bool inside = s_image_base > USER_AREA;
++  const uint64_t pools = inside ? (s_low_limit + 4 * GIB - 1) / (4 * GIB) * (4 * GIB) : USER_AREA;
++  if (inside) vm_extent_append(ctx, USER_AREA, s_image_base, true, "");
++  vm_extent_append(ctx, heap_start, stack_floor, true, "");
++  vm_extent_append(ctx, stack_floor, low_mem_limit, false, "main_stack");
++  if (s_compact) { // given back above
++    vm_extent_append(ctx, s_low_limit, pools, false, "host");
++    s_given_from = s_low_limit;
++    s_given_to = pools;
++  }
++  vm_extent_append(ctx, pools, guest_mem_sz, true, "");
+ 
+   // Set up guest stack at top of low memory region (growing downwards)
+   ctx->stack_base = stack_floor;
+@@ -530,25 +670,6 @@ GuestContext *recomp_init_runtime(size_t guest_mem_sz, const uint8_t *elf_image,
+   ctx->rsp = (low_mem_limit - 0x1000ULL) & ~0xFFULL;
+   ctx->rbp = ctx->rsp;
+ 
+-  // Register main thread stack extent in VM extents
+-  GuestVMExtent *stack_extent = (GuestVMExtent *)calloc(1, sizeof(GuestVMExtent));
+-  if (stack_extent) {
+-    stack_extent->addr = stack_floor;
+-    stack_extent->size = low_mem_limit - stack_floor;
+-    stack_extent->is_free = false;
+-    stack_extent->prot = PROT_READ | PROT_WRITE;
+-    strncpy(stack_extent->name, "main_stack", sizeof(stack_extent->name) - 1);
+-    GuestVMExtent *tail = ctx->vm_extents;
+-    while (tail && tail->next)
+-      tail = tail->next;
+-    if (tail) {
+-      tail->next = stack_extent;
+-      stack_extent->prev = tail;
+-    } else {
+-      ctx->vm_extents = stack_extent;
+-    }
+-  }
+-
+   ctx->thread_id = 1000;
+   recomp_init_main_thread(ctx);
+ 
+@@ -677,7 +798,7 @@ GuestContext *recomp_init_runtime_file(const char *image_filename,
+   if (sz > 0) {
+     // Mapped, not read: pages the game does not write stay backed by the file, so macOS can drop
+     // them under memory pressure instead of compressing or swapping them.
+-    if (mmap(ctx->mem_base, image_sz, PROT_READ | PROT_WRITE, MAP_FIXED | MAP_PRIVATE, fileno(fp), 0) ==
++    if (mmap(ctx->mem_base + s_image_base, image_sz, PROT_READ | PROT_WRITE, MAP_FIXED | MAP_PRIVATE, fileno(fp), 0) ==
+         MAP_FAILED) {
+       fprintf(stderr, "[ps4-recomp] Failed to map %s: %s\n", path, strerror(errno));
+       fclose(fp);
+@@ -691,7 +812,7 @@ GuestContext *recomp_init_runtime_file(const char *image_filename,
+   // the C build"; the eboot's first segment also starts at guest address 0 in some games.
+   // GPU windows never cover this range (ps4_gnm_guest_window.h), so Metal works either way.
+   const char *null_guard = getenv("PS4_NULL_GUARD");
+-  if (null_guard && null_guard[0] == '1') {
++  if (null_guard && null_guard[0] == '1' && s_guest_start == 0) {
+     if (mprotect(ctx->mem_base, 0x10000, PROT_NONE) == 0) {
+       fprintf(stderr, "[ps4-recomp] PS4_NULL_GUARD: guest [0, 0x10000) is PROT_NONE\n");
+     } else {
+@@ -967,8 +1088,17 @@ void recomp_dispatch_external(GuestContext *ctx, uint64_t target) {
  extern const char g_recomp_guest_text_start[] __asm("section$start$__TEXT$__recomp_guest");
  extern const char g_recomp_guest_text_end[] __asm("section$end$__TEXT$__recomp_guest");
  
@@ -8197,11 +9184,112 @@ index 5fb1091..cb2f611 100644
  }
  #else
  bool recomp_pc_in_guest_code(uint64_t pc) {
+@@ -992,8 +1122,9 @@ void recomp_free_runtime(GuestContext *ctx) {
+   ps4_gnmdriver_destroy();
+   ps4_ajm_destroy();
+ 
+-  if (ctx->mem_base) {
+-    munmap(ctx->mem_base, ctx->mem_size);
++  if (s_reserved) {
++    munmap(s_reserved, s_reserved_size);
++    s_reserved = NULL;
+   }
+   GuestVMExtent *ext = ctx->vm_extents;
+   while (ext) {
+@@ -1240,7 +1371,7 @@ uint64_t recomp_vm_alloc_named_aligned(GuestContext *ctx, size_t size,
+       uint64_t cand_addr = (curr->addr + alignment - 1) & ~(alignment - 1);
+       if (cand_addr >= curr->addr &&
+           (cand_addr + aligned_size) <= (curr->addr + curr->size)) {
+-        if (curr->addr < 0x800000000ULL || (flags & 0x80) ||
++        if ((curr->addr >= s_image_base && curr->addr < s_low_limit) || (flags & 0x80) ||
+             (name && strstr(name, "pool"))) {
+           if (!best || curr->size < best->size) {
+             best = curr;
+@@ -1369,7 +1500,14 @@ uint64_t recomp_vm_alloc_fixed(GuestContext *ctx, uint64_t desired_addr,
+   uint64_t aligned_addr = desired_addr & ~4095ULL;
+   size_t aligned_size = (size + 4095ULL) & ~4095ULL;
+ 
+-  if (aligned_addr + aligned_size > proc->mem_size ||
++  if (s_compact && aligned_addr >= proc->mem_size && size <= proc->mem_size) {
++    // The game gets the address back that it was given.
++    const uint64_t moved = recomp_vm_alloc_named_aligned(ctx, size, 2 * MIB, prot, flags & ~0x80, name);
++    fprintf(stderr, "[ps4-vm] %s: %zu MiB asked for at 0x%llx are at 0x%llx, this device has no such addresses\n",
++            name ? name : "memory", size >> 20, (unsigned long long)desired_addr, (unsigned long long)moved);
++    return moved;
++  }
++  if (aligned_addr < s_guest_start || aligned_addr + aligned_size > proc->mem_size ||
+       aligned_addr + aligned_size < aligned_addr) {
+     return (uint64_t)-1;
+   }
+@@ -1496,8 +1634,11 @@ uint64_t recomp_vm_generation(void) {
+   return atomic_load_explicit(&g_vm_generation, memory_order_acquire);
+ }
+ 
++// By address: a game can give any extent another name.
++static bool vm_extent_given(const GuestVMExtent *e) { return e->addr >= s_given_from && e->addr < s_given_to; }
++
+ static bool vm_extent_unmapped(const GuestVMExtent *e) {
+-  return e->is_free || e->is_reserved || strcmp(e->name, "reserved") == 0;
++  return e->is_free || e->is_reserved || strcmp(e->name, "reserved") == 0 || vm_extent_given(e);
+ }
+ 
+ size_t recomp_vm_unmapped_ranges(GuestContext *ctx, uint64_t (*out)[2], size_t max, uint64_t *gen) {
+@@ -1507,6 +1648,10 @@ size_t recomp_vm_unmapped_ranges(GuestContext *ctx, uint64_t (*out)[2], size_t m
+   size_t n = 0;
+   uint64_t cur_start = 0, cur_end = 0;
+   bool open = false;
++  if (s_guest_start) { // below the window: never mapped
++    cur_end = s_guest_start;
++    open = true;
++  }
+   pthread_mutex_lock(&proc->vm_mutex);
+   if (gen)
+     *gen = atomic_load_explicit(&g_vm_generation, memory_order_acquire);
+@@ -1661,7 +1806,7 @@ int recomp_vm_free(GuestContext *ctx, uint64_t addr, size_t size) {
+   }
+   size_t n = 0;
+   for (GuestVMExtent *e = proc->vm_extents; e; e = e->next)
+-    if (!e->is_free && e->addr >= start && e->addr + e->size <= end)
++    if (!e->is_free && !vm_extent_given(e) && e->addr >= start && e->addr + e->size <= end)
+       n++;
+   if (n == 0) {
+     pthread_mutex_unlock(&proc->vm_mutex);
+@@ -1676,7 +1821,7 @@ int recomp_vm_free(GuestContext *ctx, uint64_t addr, size_t size) {
+   }
+   size_t k = 0;
+   for (GuestVMExtent *e = proc->vm_extents; e && k < n; e = e->next)
+-    if (!e->is_free && e->addr >= start && e->addr + e->size <= end) {
++    if (!e->is_free && !vm_extent_given(e) && e->addr >= start && e->addr + e->size <= end) {
+       ranges[k].addr = e->addr;
+       ranges[k].size = e->size;
+       k++;
+@@ -1695,7 +1840,7 @@ int recomp_vm_free(GuestContext *ctx, uint64_t addr, size_t size) {
+   pthread_mutex_lock(&proc->vm_mutex);
+   for (size_t i = 0; i < k; i++)
+     for (GuestVMExtent *e = proc->vm_extents; e; e = e->next)
+-      if (!e->is_free && e->addr >= ranges[i].addr && e->addr + e->size <= ranges[i].addr + ranges[i].size) {
++      if (!e->is_free && !vm_extent_given(e) && e->addr >= ranges[i].addr && e->addr + e->size <= ranges[i].addr + ranges[i].size) {
+         e->is_free = true;
+         e->is_reserved = false;
+         e->name[0] = '\0';
 diff --git a/pkg/runtime/core/recomp_runtime.h b/pkg/runtime/core/recomp_runtime.h
-index b637c6d..1c2652d 100644
+index b637c6d..a06a6ba 100644
 --- a/pkg/runtime/core/recomp_runtime.h
 +++ b/pkg/runtime/core/recomp_runtime.h
-@@ -37,6 +37,8 @@ void recomp_dispatch_external(GuestContext *ctx, uint64_t target);
+@@ -12,6 +12,12 @@ extern "C" {
+ // Runtime initialization and memory layout
+ GuestContext *recomp_init_runtime(size_t guest_mem_sz, const uint8_t *elf_image, size_t image_size, const char *prog_name);
+ GuestContext *recomp_init_runtime_file(const char *image_filename, size_t requested_mem_sz, const char *prog_name);
++// Where the program was linked to run; set before the calls above. 0 for a compiled build.
++void recomp_set_image_base(uint64_t base);
++// The lowest guest address with memory behind it: 0, or the program's where the host has no room below it.
++uint64_t recomp_guest_start(void);
++// Why recomp_init_runtime failed, or "".
++const char *recomp_memory_error(void);
+ void recomp_init_process_param(GuestContext *ctx, uint64_t proc_param_addr);
+ // One module's PT_TLS block in the process's static TLS area, as the generator laid it out
+ // (elfloader.TLSModule, FreeBSD rtld order, TLS variant II): module id's block is at
+@@ -37,6 +43,8 @@ void recomp_dispatch_external(GuestContext *ctx, uint64_t target);
  // the pinned host registers; in host code (shims, the bridge, helpers) the GuestContext holds
  // what the last guest -> host transition stored. Async-signal-safe.
  bool recomp_pc_in_guest_code(uint64_t pc);
@@ -8210,6 +9298,227 @@ index b637c6d..1c2652d 100644
  // Called for every guest PAUSE from _recomp_spin_pause in the assembly bridge: counts consecutive
  // pauses in the general register set only and returns true when the throttle is due to sleep.
  bool recomp_spin_pause_impl(GuestContext *ctx);
+diff --git a/pkg/runtime/kernel/memory/ps4_direct_mem.c b/pkg/runtime/kernel/memory/ps4_direct_mem.c
+index 1935cd7..fc2f45d 100644
+--- a/pkg/runtime/kernel/memory/ps4_direct_mem.c
++++ b/pkg/runtime/kernel/memory/ps4_direct_mem.c
+@@ -26,9 +26,9 @@ static DirectMemBlock *g_direct_blocks = NULL;
+ static pthread_mutex_t g_direct_mutex = PTHREAD_MUTEX_INITIALIZER;
+ 
+ // ---------------------------------------------------------------------------------
+-// Physical backing for direct memory. Every direct-memory page lives at
+-// g_phys_base + physAddr (a lazily committed host region); sceKernelMapDirectMemory
+-// aliases guest virtual ranges onto it (mach_vm_remap, shared), so the same physical
++// Physical backing for direct memory. Every allocated direct-memory page belongs to a memory
++// object without an address of its own (its pages are committed on first touch): an iPhone has
++// few addresses to spare. sceKernelMapDirectMemory maps guest virtual ranges onto it, so the same physical
+ // pages can be mapped at several guest addresses, unmapped and re-mapped elsewhere
+ // with their contents intact (Naughty Dog's memory linearizer relies on this).
+ // ---------------------------------------------------------------------------------
+@@ -40,42 +40,135 @@ typedef struct DirectMapping {
+ } DirectMapping;
+ 
+ static DirectMapping *g_dmaps = NULL; // protected by g_direct_mutex
+-static uint8_t *g_phys_base = NULL;
+-static size_t g_phys_size = 0;
++
++// [phys, phys + size) is the memory object from offset on. Protected by g_direct_mutex.
++typedef struct PhysSegment {
++    uint64_t phys, size, offset;
++#if defined(__APPLE__)
++    mach_port_t object;
++#endif
++    struct PhysSegment *next;
++} PhysSegment;
++static PhysSegment *g_phys = NULL;
+ 
+ void ps4_gnm_guest_remapped(uint64_t addr, uint64_t size) __attribute__((weak));
+ 
+-static void dm_phys_init(void) {
+-    if (g_phys_base || getenv("PS4_NO_PHYS_ALIAS")) return;
+-    size_t sz = 128ULL << 30; // virtual only; pages are committed on first touch
+-    void *p = mmap(NULL, sz, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+-    if (p == MAP_FAILED) {
+-        fprintf(stderr, "[ps4-mem] WARNING: cannot reserve physical backing (%d); direct memory aliasing disabled\n", errno);
+-        return;
++static bool dm_aliasing(void) {
++#if defined(__APPLE__)
++    static int on = -1;
++    if (on < 0) on = getenv("PS4_NO_PHYS_ALIAS") == NULL;
++    return on;
++#else
++    return false;
++#endif
++}
++
++// Gives the memory of physical [phys, phys + len) back to the host. No guest range maps it any more.
++// Caller holds g_direct_mutex.
++static void dm_phys_drop(uint64_t phys, uint64_t len) {
++#if defined(__APPLE__)
++    const uint64_t end = phys + len;
++    for (PhysSegment **pp = &g_phys; *pp;) {
++        PhysSegment *s = *pp;
++        const uint64_t send = s->phys + s->size;
++        const uint64_t from = s->phys > phys ? s->phys : phys, to = send < end ? send : end;
++        if (from >= to) { pp = &s->next; continue; }
++        if (from == s->phys && to == send) {
++            *pp = s->next;
++            mach_port_deallocate(mach_task_self(), s->object);
++            free(s);
++            continue;
++        }
++        // The object stays for the rest of its segment; these pages of it are not needed.
++        mach_vm_address_t at = 0;
++        if (mach_vm_map(mach_task_self(), &at, to - from, 0, VM_FLAGS_ANYWHERE, s->object, s->offset + (from - s->phys),
++                        FALSE, VM_PROT_READ | VM_PROT_WRITE, VM_PROT_READ | VM_PROT_WRITE, VM_INHERIT_NONE) == KERN_SUCCESS) {
++            madvise((void *)(uintptr_t)at, (size_t)(to - from), MADV_FREE_REUSABLE);
++            mach_vm_deallocate(mach_task_self(), at, to - from);
++        }
++        PhysSegment *tail = NULL;
++        if (to < send && from > s->phys) {
++            tail = (PhysSegment *)calloc(1, sizeof(*tail));
++            if (tail) {
++                *tail = *s;
++                mach_port_mod_refs(mach_task_self(), s->object, MACH_PORT_RIGHT_SEND, 1);
++                tail->phys = to;
++                tail->offset += to - s->phys;
++                tail->size = send - to;
++                s->next = tail;
++            }
++        }
++        if (from > s->phys) {
++            s->size = from - s->phys;
++        } else {
++            s->offset += to - s->phys;
++            s->phys = to;
++            s->size = send - to;
++        }
++        pp = tail ? &tail->next : &s->next;
+     }
+-    g_phys_base = (uint8_t *)p;
+-    g_phys_size = sz;
++#else
++    (void)phys; (void)len;
++#endif
++}
++
++// New, zeroed memory for physical [phys, phys + len). Caller holds g_direct_mutex.
++static bool dm_phys_add(uint64_t phys, uint64_t len) {
++#if defined(__APPLE__)
++    if (!dm_aliasing()) return true;
++    dm_phys_drop(phys, len);
++    const uint64_t end = phys + len;
++    for (uint64_t at = phys; at < end;) {
++        memory_object_size_t size = end - at < (256ULL << 20) ? end - at : 256ULL << 20;
++        const uint64_t want = size;
++        PhysSegment *s = (PhysSegment *)calloc(1, sizeof(*s));
++        const kern_return_t kr = s ? mach_make_memory_entry_64(mach_task_self(), &size, 0,
++                                                               MAP_MEM_NAMED_CREATE | VM_PROT_READ | VM_PROT_WRITE,
++                                                               &s->object, MACH_PORT_NULL) : KERN_NO_SPACE;
++        if (kr != KERN_SUCCESS || size < want) {
++            fprintf(stderr, "[ps4-mem] ERROR: no memory object of %llu MiB for direct memory: %d\n",
++                    (unsigned long long)(want >> 20), kr);
++            if (s && kr == KERN_SUCCESS) mach_port_deallocate(mach_task_self(), s->object);
++            free(s);
++            dm_phys_drop(phys, len);
++            return false;
++        }
++        s->phys = at;
++        s->size = want;
++        s->next = g_phys;
++        g_phys = s;
++        at += want;
++    }
++#else
++    (void)phys; (void)len;
++#endif
++    return true;
+ }
+ 
+ // Map guest [vaddr, vaddr+len) onto physical [phys, phys+len). Caller holds g_direct_mutex.
+ static int dm_alias(GuestContext *ctx, uint64_t vaddr, uint64_t phys, size_t len) {
+ #if defined(__APPLE__)
+     GuestContext *proc = ctx->process_ctx ? ctx->process_ctx : ctx;
+-    if (!g_phys_base || ((vaddr | phys | len) & 0x3fffULL) || phys + len > g_phys_size ||
+-        vaddr + len > proc->mem_size)
+-        return -1;
+-    mach_vm_address_t target = (mach_vm_address_t)(uintptr_t)(proc->mem_base + vaddr);
+-    vm_prot_t cur = 0, max = 0;
+-    kern_return_t kr;
+-    PS4_HITCH_TIMED(PS4_HITCH_VM, kr = mach_vm_remap(mach_task_self(), &target, len, 0,
+-                                                     VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, mach_task_self(),
+-                                                     (mach_vm_address_t)(uintptr_t)(g_phys_base + phys), FALSE,
+-                                                     &cur, &max, VM_INHERIT_SHARE));
+-    if (kr != KERN_SUCCESS) {
+-        fprintf(stderr, "[ps4-mem] mach_vm_remap(va=0x%llx phys=0x%llx len=0x%zx) failed: %d\n",
+-                (unsigned long long)vaddr, (unsigned long long)phys, len, kr);
+-        return -1;
++    if (!dm_aliasing() || ((vaddr | phys | len) & 0x3fffULL) || vaddr + len > proc->mem_size) return -1;
++    uint64_t mapped = 0;
++    for (const PhysSegment *s = g_phys; s; s = s->next) {
++        const uint64_t from = s->phys > phys ? s->phys : phys;
++        const uint64_t to = s->phys + s->size < phys + len ? s->phys + s->size : phys + len;
++        if (from >= to) continue;
++        mach_vm_address_t target = (mach_vm_address_t)(uintptr_t)(proc->mem_base + vaddr + (from - phys));
++        kern_return_t kr;
++        PS4_HITCH_TIMED(PS4_HITCH_VM, kr = mach_vm_map(mach_task_self(), &target, to - from, 0,
++                                                       VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, s->object,
++                                                       s->offset + (from - s->phys), FALSE, VM_PROT_READ | VM_PROT_WRITE,
++                                                       VM_PROT_READ | VM_PROT_WRITE, VM_INHERIT_SHARE));
++        if (kr != KERN_SUCCESS) {
++            fprintf(stderr, "[ps4-mem] mach_vm_map(va=0x%llx phys=0x%llx len=0x%zx) failed: %d\n",
++                    (unsigned long long)vaddr, (unsigned long long)phys, len, kr);
++            return -1;
++        }
++        mapped += to - from;
+     }
++    if (mapped != len) return -1;
+     DirectMapping *m = (DirectMapping *)calloc(1, sizeof(*m));
+     if (m) {
+         m->vaddr = vaddr;
+@@ -271,7 +364,6 @@ int ps4_direct_mem_init(void) {
+         g_direct_blocks->next = NULL;
+         g_direct_blocks->prev = NULL;
+         g_direct_inited = 1;
+-        dm_phys_init();
+     }
+     pthread_mutex_unlock(&g_direct_mutex);
+     return 0;
+@@ -383,6 +475,10 @@ int sceKernelAllocateDirectMemory(off_t searchStart, off_t searchEnd, size_t len
+         best->size = aligned_len;
+     }
+ 
++    if (!dm_phys_add((uint64_t)best->phys_offset, best->size)) {
++        pthread_mutex_unlock(&g_direct_mutex);
++        return 0x80020023; // ORBIS_KERNEL_ERROR_EAGAIN
++    }
+     best->is_free = 0;
+     best->memory_type = type;
+     *physAddrOut = best->phys_offset;
+@@ -453,7 +549,7 @@ int sceKernelMapDirectMemory(GuestContext *ctx, void **addrInOut, size_t length,
+ 
+     found->mapped_guest_vaddr = vaddr;
+     *addrInOut = (void *)vaddr;
+-    if (dm_alias(ctx, vaddr, (uint64_t)physAddr, (length + 0x3fffULL) & ~0x3fffULL) != 0 && g_phys_base) {
++    if (dm_alias(ctx, vaddr, (uint64_t)physAddr, (length + 0x3fffULL) & ~0x3fffULL) != 0 && dm_aliasing()) {
+         fprintf(stderr, "[ps4-mem] WARNING: direct mapping 0x%llx (phys 0x%llx) is not physically aliased\n",
+                 (unsigned long long)vaddr, (unsigned long long)physAddr);
+     }
+@@ -539,13 +635,7 @@ static int dm_release(GuestContext *ctx, off_t physAddr, size_t length, bool che
+     }
+     for (DirectMemBlock *b = g_direct_blocks; b; b = b->next) {
+         if (b->phys_offset >= start && b->phys_offset < end && !b->is_free) {
+-            // Fresh pages give the memory back to the host (madvise(MADV_DONTNEED) does not on
+-            // macOS). No guest range maps them any more.
+-            if (g_phys_base && (uint64_t)b->phys_offset + b->size <= g_phys_size &&
+-                mmap(g_phys_base + b->phys_offset, b->size, PROT_READ | PROT_WRITE,
+-                     MAP_FIXED | MAP_ANON | MAP_PRIVATE, -1, 0) == MAP_FAILED)
+-                fprintf(stderr, "[ps4-mem] ERROR: cannot release direct memory 0x%llx+0x%zx: %d\n",
+-                        (unsigned long long)b->phys_offset, b->size, errno);
++            dm_phys_drop((uint64_t)b->phys_offset, b->size);
+             b->is_free = 1;
+             b->mapped_guest_vaddr = 0;
+         }
 diff --git a/pkg/runtime/kernel/threading/ps4_stall_profile.c b/pkg/runtime/kernel/threading/ps4_stall_profile.c
 index 979c700..a5f426e 100644
 --- a/pkg/runtime/kernel/threading/ps4_stall_profile.c
@@ -8253,6 +9562,29 @@ index 979c700..a5f426e 100644
  uint64_t stall_profile_thread_cpu_us(pthread_t th) {
    (void)th;
    return 0;
+diff --git a/pkg/runtime/kernel/threading/ps4_threading.c b/pkg/runtime/kernel/threading/ps4_threading.c
+index fca9d16..719f77b 100644
+--- a/pkg/runtime/kernel/threading/ps4_threading.c
++++ b/pkg/runtime/kernel/threading/ps4_threading.c
+@@ -623,11 +623,18 @@ void ps4_thread_cleanup_pop_host(PthreadCleanupEntry *e) {
+ }
+ 
+ #if defined(__APPLE__)
++#include <TargetConditionals.h>
+ static void guest_worker_apply_qos(const char *name) {
+   static const char kPrefix[] = "NdJobWorkerThread";
+   if (strncmp(name, kPrefix, sizeof kPrefix - 1) != 0) return;
+   const char *e = getenv("PS4_GUEST_WORKER_QOS");
++#if TARGET_OS_IPHONE
++  // A phone has two fast cores, and the encoder and the submit thread need both: with the workers one
++  // level lower the frame is about 1 ms shorter than with "initiated".
++  if (!e || !e[0]) e = "default";
++#else
+   if (!e || !e[0]) e = "initiated";
++#endif
+   if (strcmp(e, "default") == 0) return;
+   qos_class_t cls;
+   if (strcmp(e, "utility") == 0) cls = QOS_CLASS_UTILITY;
 diff --git a/pkg/runtime/modules/libSceAudioOut/ps4_audioout.c b/pkg/runtime/modules/libSceAudioOut/ps4_audioout.c
 index 01a718e..5913e4b 100644
 --- a/pkg/runtime/modules/libSceAudioOut/ps4_audioout.c
@@ -8593,10 +9925,219 @@ index 2b450fd..1854390 100644
 +
 +#endif
 diff --git a/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_draw.mm b/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_draw.mm
-index 387d076..8a537fb 100644
+index 387d076..02938d8 100644
 --- a/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_draw.mm
 +++ b/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_draw.mm
-@@ -3252,7 +3252,9 @@ MTLCompileOptions* CompileOptions() {
+@@ -65,6 +65,7 @@
+ #include "ps4_gnm_guest_window.h"
+ #include "ps4_gnm_membudget.h"
+ #include "ps4_gnm_pending_writes.h"
++#include "ps4_gnm_thread_watch.h"
+ #include "ps4_gnm_buffer_fill.h"
+ #include "ps4_gnm_copy_shader.h"
+ #include "ps4_gnm_rectlist.h"
+@@ -362,8 +363,13 @@ inline bool Inline() {
+     return t_worker || !async.load(std::memory_order_relaxed);
+ }
+ 
++// For the perf lines (leaked: their samplers run until the process ends)
++ps4gnm::ThreadWatch& g_watch_encoder = *new ps4gnm::ThreadWatch;
++ps4gnm::ThreadWatch& g_watch_submit = *new ps4gnm::ThreadWatch;
++
+ void Worker() {
+     t_worker = true;
++    g_watch_encoder.Attach();
+     pthread_setname_np("GNM Encoder");
+     // on the frame's critical path: keep it off the efficiency cores
+     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+@@ -386,6 +392,7 @@ void Worker() {
+         size_t n = 0;
+         t_batch = &batch;
+         ++t_batch_gen;
++        g_watch_encoder.Tick(true);
+         while (n < batch.size()) {
+             @autoreleasepool {
+                 Locked lk; // free for the service thread between chunks of jobs
+@@ -398,6 +405,7 @@ void Worker() {
+                     if (g_gms.miss.load(std::memory_order_relaxed)) GmService();
+                 }
+             }
++            g_watch_encoder.Tick();
+         }
+         t_batch = nullptr;
+         t_batch_idx = 0;
+@@ -453,6 +461,10 @@ void DeferDraw(std::function<void()> f, DrawRec* draw, JobKind kind = JobKind::B
+         if (g_gms.miss.load(std::memory_order_relaxed)) GmService();
+         return;
+     }
++    if (draw) {
++        static std::atomic<bool> watched{false};
++        if (!watched.load(std::memory_order_relaxed) && !watched.exchange(true)) g_watch_submit.Attach();
++    }
+     bool wake;
+     {
+         std::unique_lock<std::mutex> lk(mu);
+@@ -1238,7 +1250,7 @@ void PrintCompileStats() {
+ bool g_trace_reads = false;
+ bool ReadGuest(void* c, uint64_t addr, void* dst, uint64_t size) {
+     GuestContext* ctx = (GuestContext*)c;
+-    if (!ctx || !ctx->mem_base || addr == 0 || addr >= ctx->mem_size || size > ctx->mem_size - addr)
++    if (!ctx || !ctx->mem_base || addr == 0 || addr < recomp_guest_start() || addr >= ctx->mem_size || size > ctx->mem_size - addr)
+         return false;
+     memcpy(dst, ctx->mem_base + addr, size);
+     if (g_trace_reads) fprintf(stderr, "[gnm-trace]      read 0x%llx +%llu\n", (unsigned long long)addr, (unsigned long long)size);
+@@ -1577,6 +1589,7 @@ void StartGpuMemSampler(uint64_t mem_size) {
+         pthread_setname_np("gnm-mem");
+         ps4_gpumem_log_state log{};
+         ps4_gpumem_budget_state budget{};
++        int low = 0;
+         uint64_t peak_charged = 0, peak_wired = 0, peak_tex = 0;
+         const uint64_t t_start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+         for (;;) {
+@@ -1593,7 +1606,13 @@ void StartGpuMemSampler(uint64_t mem_size) {
+             char line[512];
+             const int change = ps4_gpumem_budget_update(&budget, &g_mem.policy, charged);
+             g_mem.charged.store(charged, std::memory_order_relaxed);
+-            g_mem.over.store(budget.over != 0, std::memory_order_release);
++            // An app that takes more than iOS allows is closed without a warning: over budget, too, when
++            // little is left of that.
++            const uint64_t left = ps4_gpumem_available_bytes();
++            if (ps4_gpumem_low_update(&low, left) > 0)
++                RLog("gpumem-low", "[gnm-mem] only %llu MiB left for this app: releasing what is not in use",
++                     (unsigned long long)(left >> 20));
++            g_mem.over.store(budget.over != 0 || low, std::memory_order_release);
+             if (change) {
+                 ps4_gpumem_format(line, sizeof(line), &s, g_mem.wired_base, &g_mem.policy);
+                 if (change > 0 && budget.times_over == 1)
+@@ -1611,13 +1630,14 @@ void StartGpuMemSampler(uint64_t mem_size) {
+                 ps4_gpumem_format(line, sizeof(line), &s, g_mem.wired_base, &g_mem.policy);
+                 fprintf(stderr, "[gnm-mem] %s; peak charged %llu MiB, peak wired %llu MiB; released %llu windows "
+                                 "(%llu MiB), purges %llu, large %llu, refused %llu too large / %llu with holes / %llu "
+-                                "written, copies %llu (%llu MiB)%s\n",
++                                "written, copies %llu (%llu MiB); %llu MiB left for this app%s\n",
+                         line, (unsigned long long)(peak_charged >> 20), (unsigned long long)(peak_wired >> 20),
+                         (unsigned long long)g_mem.released.load(), (unsigned long long)(g_mem.released_bytes.load() >> 20),
+                         (unsigned long long)g_mem.purges.load(), (unsigned long long)g_mem.large.load(),
+                         (unsigned long long)g_mem.refused_large.load(), (unsigned long long)g_mem.refused_holes.load(),
+                         (unsigned long long)g_mem.refused_written.load(), (unsigned long long)g_mem.copies.load(),
+-                        (unsigned long long)(g_mem.copy_bytes.load() >> 20), budget.over ? "; OVER BUDGET" : "");
++                        (unsigned long long)(g_mem.copy_bytes.load() >> 20), (unsigned long long)(left >> 20),
++                        budget.over ? "; OVER BUDGET" : low ? "; LOW" : "");
+                 if (tc) {
+                     fprintf(stderr, "[gnm-mem] texture cache at %llu s: sampled %llu (%llu MiB, peak %llu MiB, budget %llu MiB), "
+                                     "GPU-owned %llu (%llu MiB); evicted %llu (%llu MiB), superseded GPU-owned %llu (%llu MiB), "
+@@ -2126,7 +2146,7 @@ bool GuestBuffer(uint64_t addr, uint64_t size, GuestAccess access, __strong id<M
+                  bool allow_copy = true) {
+     GuestContext* ctx = S.ctx;
+     if (g_remap_pending.load(std::memory_order_acquire)) DropRemappedWindows();
+-    if (!ctx) return false;
++    if (!ctx || addr < recomp_guest_start()) return false;
+     uint64_t base64, end64, nwin64;
+     if (!ps4_gnm_guest_window_range(addr, size, ctx->mem_size, &base64, &end64, &nwin64)) return false;
+ 
+@@ -2847,6 +2867,63 @@ void FlushComputeImpl() {
+     g_hold.cv.notify_one();
+ }
+ 
++// ---- Dispatches whose results the CPU needs soon ----
++// Some shader data is read by the CPU (the flattened user data) after a dispatch of the same frame
++// wrote it, so the encoder has to wait for that dispatch (ResolveFlatHazards). A program whose write
++// was still in the open command buffer then is remembered, and from then on its dispatches are
++// committed at once: they run while the encoder goes on with the frame, not when it waits.
++struct EarlyWriters {
++    static constexpr size_t kRecent = 4096, kMax = 8;
++    static constexpr uint32_t kPerFrame = 4; // commits a frame
++    struct Rec {
++        uint64_t epoch = 0, pgm = 0; // the last write of the dispatch, its program
++    };
++    std::vector<Rec> recent = std::vector<Rec>(kRecent);
++    size_t next = 0;
++    std::vector<uint64_t> pgms;
++    std::deque<std::pair<uint64_t, uint64_t>> marks; // the seqs committed last, with their last write
++    uint64_t encoded = 0; // the program of the last job, if it is one of pgms
++    uint64_t frame = 0;
++    uint32_t commits = 0;
++
++    bool Has(uint64_t pgm) const { return std::find(pgms.begin(), pgms.end(), pgm) != pgms.end(); }
++    void Encoded(uint64_t pgm, uint64_t before, uint64_t after) {
++        if (after == before || !pgm) return;
++        recent[next++ % kRecent] = {after, pgm};
++        if (Has(pgm)) encoded = pgm;
++    }
++    void Committed(uint64_t seq, uint64_t epoch) {
++        marks.push_back({seq, epoch});
++        if (marks.size() > 256) marks.pop_front();
++    }
++    // The CPU has to wait for write number `epoch`, committed in `seq` (UINT64_MAX: not yet). Returns
++    // the seq of the newest write of the remembered programs: the next draws read what their other
++    // dispatches wrote, which may be in later command buffers, and one wait is cheaper than several.
++    uint64_t WaitFor(uint64_t epoch, uint64_t seq) {
++        const Rec* writer = nullptr;
++        for (const Rec& r : recent)
++            if (r.epoch >= epoch && (!writer || r.epoch < writer->epoch)) writer = &r;
++        if (!writer) return seq;
++        if (!Has(writer->pgm)) {
++            if (pgms.size() >= kMax) pgms.erase(pgms.begin());
++            pgms.push_back(writer->pgm);
++        }
++        uint64_t newest = 0;
++        for (const Rec& r : recent)
++            if (Has(r.pgm)) newest = std::max(newest, r.epoch);
++        for (const auto& [at, last] : marks)
++            if (last >= newest) return std::max(seq, at);
++        return UINT64_MAX;
++    }
++    // At the start of a job of program pgm (0: a draw): true if what is encoded is to be committed.
++    bool Due(uint64_t pgm, uint64_t present) {
++        if (!encoded || encoded == pgm) return false;
++        encoded = 0;
++        if (frame != present) frame = present, commits = 0;
++        return commits++ < kPerFrame;
++    }
++} g_early;
++
+ // Draws and dispatches encoded (S.n_draws + S.n_dispatches) when the main command buffer was last
+ // committed (encoder thread).
+ uint64_t g_works_at_commit = 0;
+@@ -2907,6 +2984,7 @@ void Commit() {
+         S.gpu_written.clear();
+     }
+     S.pending_writes.Commit(seq);
++    g_early.Committed(seq, S.write_epoch);
+     S.table_writes[kTgtMain].Commit(seq);
+     PruneTableWrites();
+     done->tex_cache = S.tex;
+@@ -3169,6 +3247,29 @@ void WaitAll() {
+     S.wait_ms += (CFAbsoluteTimeGetCurrent() - t0) * 1000.0;
+ }
+ 
++// Waits until the command buffer committed as `seq` has completed, and those before it: the work
++// committed after it goes on. (WaitAll leaves the GPU without work, and waits for all of a frame's.)
++void WaitSeq(uint64_t seq) {
++    if (GmResolved() < g_gms.committed) return WaitAll(); // results of guest memory dispatches may be missing
++    const double t0 = CFAbsoluteTimeGetCurrent();
++    if (S.completed_pub.load() < seq) S.n_waits++, S.n_waits_total++;
++    while (!S.hung && S.completed_pub.load() < seq) {
++        const uint64_t done = S.completed_pub.load();
++        bool progressed;
++        {
++            encq::Unlocked free_state;
++            std::unique_lock<std::mutex> lk(g_gms.mu);
++            progressed = g_gms.cv.wait_for(lk, std::chrono::duration<double, std::milli>(S.gpu_timeout_ms),
++                                           [&] { return S.completed_pub.load() != done; });
++        }
++        if (!progressed) return WaitAll(); // its watchdog reports the work and gives up
++    }
++    PruneCompletedWrites();
++    const double ms = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0;
++    g_hitch.wait_ms += ms;
++    S.wait_ms += ms;
++}
++
+ // =====================================================================================
+ // Shaders
+ // =====================================================================================
+@@ -3252,7 +3353,9 @@ MTLCompileOptions* CompileOptions() {
      opt.fastMathEnabled = NO;
  #pragma clang diagnostic pop
      opt.preserveInvariance = YES;
@@ -8606,7 +10147,7 @@ index 387d076..8a537fb 100644
      return opt;
  }
  
-@@ -3505,7 +3507,11 @@ std::string FinalMslStr(const char* raw_msl, bool invariant_pos) {
+@@ -3505,7 +3608,11 @@ std::string FinalMslStr(const char* raw_msl, bool invariant_pos) {
          return e ? (uint32_t)strtoul(e, nullptr, 0) : ps4gnm::kShaderLoopBudget;
      }();
      bool log = false;
@@ -8618,8 +10159,375 @@ index 387d076..8a537fb 100644
      return ps4gnm::AddLoopBudget(msl_str, budget, log, Fnv(msl_str.data(), msl_str.size()));
  }
  
+@@ -5776,19 +5883,22 @@ bool ResolveFlatHazards(const FlatStage* st, uint32_t n, uint64_t snap, bool* re
+     const Shader* hit_s = nullptr;
+     GpuWrite hit{};
+     uint64_t hit_read[2] = {}, pending_seq = 0;
+-    for (uint32_t k = 0; k < n && !hit_s; ++k) {
++    // every range of every stage: pending_seq is the newest write any of them needs
++    for (uint32_t k = 0; k < n; ++k) {
+         if (!st[k].s || !st[k].reads) continue;
+         for (const auto& read : *st[k].reads) {
+-            if (!OverlapsWriteAfter(read[0], read[1], snap, &hit, &pending_seq)) continue;
++            GpuWrite h{};
++            const uint64_t newest = pending_seq;
++            if (!OverlapsWriteAfter(read[0], read[1], snap, &h, &pending_seq)) continue;
++            if (hit_s && pending_seq <= newest) continue;
+             hit_s = st[k].s;
++            hit = h;
+             hit_read[0] = read[0];
+             hit_read[1] = read[1];
+-            break;
+         }
+     }
+     if (!hit_s) return true;
+     g_table_stats.hazard_drains.fetch_add(1, std::memory_order_relaxed);
+-    // Other stages or ranges may depend on later writes than the first hit, on either queue.
+     // Only a write that has not completed yet needs the GPU drained: one that completed after the
+     // CP's snapshot is already in guest memory, so reading the data again (below) is enough.
+     // Draining on a completed write stalled the encoder once per draw of a batch that reads the
+@@ -5802,18 +5912,38 @@ bool ResolveFlatHazards(const FlatStage* st, uint32_t n, uint64_t snap, bool* re
+               "(0x%llx+0x%llx): %s, shader data read again",
+          (unsigned long long)hit_s->code_addr, (unsigned long long)hit_read[0], (unsigned long long)hit_read[1],
+          (unsigned long long)hit.addr, (unsigned long long)hit.size,
+-         pending ? "draining" : "the write completed since");
++         pending ? "waiting for it" : "the write completed since");
+     if (pending) {
++        pending_seq = g_early.WaitFor(hit.epoch, pending_seq);
++        if (pending_seq == UINT64_MAX) {
++            Commit();
++            CommitAsync();
++            pending_seq = S.committed_seq;
++        }
++        WaitSeq(pending_seq);
++        if (S.hung) return false;
++    }
++    for (int round = 0;; ++round) {
++        // read again: a pointer among the data may be another now, to data a write is still pending for
++        const uint64_t before = S.completed_pub.load();
++        bool again = false;
++        for (uint32_t k = 0; k < n; ++k) {
++            const Shader* s = st[k].s;
++            if (!s) continue;
++            BuildFlat(s, st[k].ud, st[k].flat, st[k].reads);
++            for (const auto& read : *st[k].reads) {
++                GpuWrite h{};
++                uint64_t seq = 0;
++                if (round == 0 && !again) again = OverlapsWriteAfter(read[0], read[1], before, &h, &seq);
++            }
++        }
++        if (!again) break;
+         Commit();
+         WaitAll();
+         if (S.hung) return false;
+     }
+-    for (uint32_t k = 0; k < n; ++k) {
+-        const Shader* s = st[k].s;
+-        if (!s) continue;
+-        BuildFlat(s, st[k].ud, st[k].flat, st[k].reads);
+-        if (st[k].img) DecodeStageImages(s, *st[k].flat, st[k].img);
+-    }
++    for (uint32_t k = 0; k < n; ++k)
++        if (st[k].s && st[k].img) DecodeStageImages(st[k].s, *st[k].flat, st[k].img);
+     for (uint32_t k = 0; k < n; ++k) {
+         const Shader* s = st[k].s;
+         if (!s) continue;
+@@ -6162,6 +6292,13 @@ bool BindStage(const Shader* s, const uint32_t ud[16], const std::vector<uint32_
+                 } else if (ib.is_storage) {
+                     nlevels = 1;
+                 }
++                // The texture may leave out the largest levels; a view of only those gets the largest it has.
++                if (const uint32_t out = ib.is_storage || ib.is_depth ? 0 : DroppedMips(img);
++                    out && tex.width == img.width >> out) {
++                    const uint32_t end = level + std::max(1u, nlevels);
++                    level = level > out ? level - out : 0;
++                    nlevels = end > out + level ? end - out - level : 1;
++                }
+                 v = AdaptTexture(tex, want, img, level, nlevels);
+             }
+             if (ib.msl_arg_index != UINT32_MAX) b.ArgTexture(v, ib.msl_arg_index, argtab);
+@@ -7129,7 +7266,7 @@ bool EncodeGpuUploadAt(uint64_t address, const SurfaceDesc& sd, const TextureCac
+         EnsureCmd();
+     }
+     S.be->BeginCopies();
+-    for (uint32_t m = 0; m < up.levels; ++m) { // bounds validated above
++    for (uint32_t m = up.dropped; m < up.levels; ++m) { // bounds validated above
+         const MipLayout& ml = up.layout.mips[m];
+         const uint32_t w = std::max(1u, up.width >> m), h = is1d ? 1u : std::max(1u, up.height >> m);
+         const uint64_t row = (uint64_t)ml.pitch * bpe, image = row * ml.height;
+@@ -7139,7 +7276,7 @@ bool EncodeGpuUploadAt(uint64_t address, const SurfaceDesc& sd, const TextureCac
+         const uint32_t slices = is3d ? 1u : std::min<uint32_t>(std::min(up.layers, ml.slices), (uint32_t)tex_slices);
+         for (uint32_t sl = 0; sl < slices; ++sl) {
+             const uint64_t off = src_base + ml.offset + (uint64_t)sl * image;
+-            S.be->CopyBufferToTexture(src, off, row, is3d ? image : 0, MTLSizeMake(w, h, d), tex, sl, m,
++            S.be->CopyBufferToTexture(src, off, row, is3d ? image : 0, MTLSizeMake(w, h, d), tex, sl, m - up.dropped,
+                                       MTLOriginMake(0, 0, 0));
+         }
+     }
+@@ -12006,8 +12143,10 @@ bool Draw(GuestContext* ctx, const uint32_t* regs, const DrawArgs& args) {
+ // once that one completed, under a draw still reading them: DRIVECLUB's black wedges on Metal 3).
+ // PS4_GNM_COMMIT_EACH=1 (debug): one command buffer per draw or dispatch, so a failing or hanging
+ // command buffer (PS4_GNM_HANG_REPORT_MS, PS4_GNM_ENCODER_STATUS) names one shader.
+-void CommitAtJobStart() {
++// pgm: the program of a dispatch job (g_early), 0 for a draw.
++void CommitAtJobStart(uint64_t pgm = 0) {
+     static const bool each = getenv("PS4_GNM_COMMIT_EACH") != nullptr;
++    const bool early = g_early.Due(pgm, S.present_idx);
+     if (!MainCmdOpen()) return;
+     const uint64_t works = S.n_draws + S.n_dispatches - g_works_at_commit;
+     const auto gpu_idle = [] {
+@@ -12015,7 +12154,7 @@ void CommitAtJobStart() {
+         return S.completed_seq >= S.committed_seq;
+     };
+     if (each || (S.be->OpenEncoder() != GnmEncoder::Render &&
+-                 (works >= kCommitWorks || (works >= kCommitWorksIdleGpu && gpu_idle()))))
++                 (early || works >= kCommitWorks || (works >= kCommitWorksIdleGpu && gpu_idle()))))
+         Commit();
+ }
+ 
+@@ -15882,7 +16021,11 @@ void DispatchEncode(DispatchRec*& rp) {
+         ~AsyncBindScope() { g_bind_async = false; }
+     } async_bind_scope(r.queue_kind == kQueueCompute);
+     const TableReadEncoded table_read(r.table_snap);
+-    CommitAtJobStart();
++    CommitAtJobStart(r.cs->info.pgm_hash);
++    struct NoteWrites {
++        uint64_t pgm, before = S.write_epoch;
++        ~NoteWrites() { g_early.Encoded(pgm, before, S.write_epoch); }
++    } note_writes{r.cs->info.pgm_hash};
+     if (S.hung) return;
+     cap::EncodeScope cap_scope;
+     if (!BackendHas(kGnmCapCompute)) {
+@@ -16350,6 +16493,13 @@ template <class Describe> void PresentStats(Describe&& describe) {
+                 (unsigned long long)(pend_now - pend0));
+         fw_s0 = fw_s, fw_t0 = fw_t, fw_w0 = fw_w, skip0 = skip_now, pend0 = pend_now;
+         S.be->PrintEncoderTimes(300);
++        if (ps4gnm::ThreadWatch::Enabled()) {
++            NSProcessInfo* pi = NSProcessInfo.processInfo;
++            fprintf(stderr, "[gnm-draw] encoder per frame on core %s; heat level %ld of 3, Low Power Mode %s\n",
++                    encq::g_watch_encoder.TakeCores(300).c_str(), (long)pi.thermalState, pi.lowPowerModeEnabled ? "on" : "off");
++            fprintf(stderr, "[gnm-draw] encoder in: %s\n", encq::g_watch_encoder.TakeHot(16).c_str());
++            fprintf(stderr, "[gnm-draw] submit thread in: %s\n", encq::g_watch_submit.TakeHot(10).c_str());
++        }
+         fprintf(stderr, "[gnm-draw] indirect fallbacks: %s in 300 presents\n", TakeIndirectFallbacks().c_str());
+         if (g_async_compute)
+             fprintf(stderr, "[gnm-draw] async compute: %s in 300 presents\n", TakeAsyncComputeLine().c_str());
+diff --git a/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_membudget.c b/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_membudget.c
+index 3c95520..965cc91 100644
+--- a/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_membudget.c
++++ b/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_membudget.c
+@@ -9,6 +9,10 @@
+ #include <mach/mach.h>
+ #include <mach/mach_vm.h>
+ #include <sys/sysctl.h>
++#include <TargetConditionals.h>
++#if TARGET_OS_IPHONE
++#include <os/proc.h>
++#endif
+ #endif
+ 
+ uint64_t ps4_gpumem_charged(const ps4_gpumem_sample *s) {
+@@ -308,6 +312,24 @@ uint64_t ps4_gpumem_mem_total(void) {
+ #endif
+ }
+ 
++uint64_t ps4_gpumem_available_bytes(void) {
++#if defined(__APPLE__) && TARGET_OS_IPHONE
++    return os_proc_available_memory();
++#else
++    return 0;
++#endif
++}
++
++int ps4_gpumem_low_update(int *low, uint64_t available) {
++    if (!available) return 0;
++    if (!*low && available < (700ull << 20)) return *low = 1;
++    if (*low && available > (1000ull << 20)) {
++        *low = 0;
++        return -1;
++    }
++    return 0;
++}
++
+ void ps4_gpumem_format(char *buf, unsigned long size, const ps4_gpumem_sample *s, uint64_t wired_base,
+                        const ps4_gpumem_policy *p) {
+     const long long wired_delta = ((long long)s->wired - (long long)wired_base) >> 20;
+diff --git a/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_membudget.h b/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_membudget.h
+index 32f9238..8fc9c6e 100644
+--- a/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_membudget.h
++++ b/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_membudget.h
+@@ -176,6 +176,12 @@ uint64_t ps4_texcache_select(ps4_texcache_item *items, uint64_t n, uint64_t tota
+ uint64_t ps4_gpumem_wired_bytes(void);
+ uint64_t ps4_gpumem_footprint_bytes(void);
+ uint64_t ps4_gpumem_mem_total(void);
++// What this app may still take before iOS closes it; 0 where there is no such limit (a Mac).
++uint64_t ps4_gpumem_available_bytes(void);
++
++// Low memory with hysteresis: *low is set below 700 MiB available and cleared above 1000 MiB.
++// Returns 1 when it was set now, -1 when it was cleared, 0 without a change.
++int ps4_gpumem_low_update(int *low, uint64_t available);
+ 
+ // Formats one telemetry line (without newline) into buf.
+ void ps4_gpumem_format(char *buf, unsigned long size, const ps4_gpumem_sample *s, uint64_t wired_base,
+diff --git a/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_pending_writes.h b/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_pending_writes.h
+index bcb7be3..b7f1d94 100644
+--- a/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_pending_writes.h
++++ b/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_pending_writes.h
+@@ -13,6 +13,12 @@
+ // (kBucketShift), and a query looks at the buckets it covers; one covering 65 or more buckets
+ // (kWideBuckets + 1) walks the pending entries instead, and an entry covering 65 or more is in every
+ // query's list (wide_).
++// A frame's small writes (constants a dispatch makes per object) share one 1 MiB bucket with what its
++// draws read: 1300 ranges there made each of the draws' checks walk them all, the largest cost of the
++// encoder thread. Entries within kSmallPages pages of 4 KiB are listed per page as well, and a query as
++// small looks at its pages and at the larger entries of its 1 MiB buckets (mid_) only.
++// A completed entry leaves the lists when they are rebuilt, once the lists hold more completed entries
++// than pending ones; until then a query skips it, and a new write of its range needs no list change.
+ // Completed entries stay for reuse (no allocation in steady state). Not thread-safe (the encoder
+ // thread's).
+ // Two command buffers can be open at once (the main one and the asynchronous compute one, kTargets):
+@@ -53,7 +59,7 @@ public:
+         if (it == idx_.end()) {
+             i = (uint32_t)e_.size();
+             idx_.emplace(k, i);
+-            e_.push_back({addr, size, epoch, 0, 0, false}); // not open yet: joins open_ below
++            e_.push_back({addr, size, epoch, 0, 0, false, false}); // not open yet: joins open_ below
+         } else {
+             i = it->second;
+         }
+@@ -61,7 +67,8 @@ public:
+         if (e.seq != kOpen || e.tgt != tgt) open_[tgt].push_back(i);
+         if (!e.live) {
+             live_.push_back(i);
+-            AddToBuckets(i);
++            if (e.listed) --dead_listed_;
++            else AddToBuckets(i);
+         }
+         e.epoch = epoch;
+         e.seq = kOpen;
+@@ -86,14 +93,14 @@ public:
+             Entry& e = e_[i];
+             if (e.seq != kOpen && e.seq <= done) {
+                 e.live = false;
++                ++dead_listed_;
+                 continue;
+             }
+             live_[n++] = i;
+         }
+-        const bool dropped = n != live_.size();
+         live_.resize(n);
+         if (e_.size() > 4 * live_.size() + keep_idle_) Compact();
+-        else if (dropped) RebuildBuckets();
++        else if (dead_listed_ > live_.size() + kKeepListed) RebuildBuckets();
+     }
+     bool Empty() const { return live_.empty(); }
+     size_t Size() const { return live_.size(); }
+@@ -115,7 +122,7 @@ public:
+         if (newest_seq) *newest_seq = 0;
+         auto check = [&](uint32_t i) {
+             const Entry& r = e_[i];
+-            if (r.seq != kOpen && r.seq <= snap) return;
++            if (!r.live || (r.seq != kOpen && r.seq <= snap)) return;
+             if (r.addr < addr + size && addr < r.addr + r.size) {
+                 if (hit && (!any || r.epoch > hit->epoch)) *hit = Range{r.addr, r.size, r.epoch};
+                 if (newest_seq) *newest_seq = std::max(*newest_seq, r.seq);
+@@ -132,14 +139,23 @@ public:
+             gen_ = 1;
+         }
+         for (uint32_t i : wide_) check(i);
+-        for (uint64_t p = p0; p <= p1; ++p) {
+-            auto it = buckets_.find(p);
+-            if (it == buckets_.end()) continue;
+-            for (uint32_t i : it->second) {
+-                if (stamp_[i] == gen_) continue; // in an earlier bucket of this query
+-                stamp_[i] = gen_;
+-                check(i);
++        const auto look = [&](const Buckets& lists, uint64_t first, uint64_t last) {
++            for (uint64_t p = first; p <= last; ++p) {
++                auto it = lists.find(p);
++                if (it == lists.end()) continue;
++                for (uint32_t i : it->second) {
++                    if (stamp_[i] == gen_) continue; // in an earlier bucket of this query
++                    stamp_[i] = gen_;
++                    check(i);
++                }
+             }
++        };
++        const uint64_t g0 = addr >> kPageShift, g1 = (addr + (size ? size - 1 : 0)) >> kPageShift;
++        if (g1 - g0 < kSmallPages) {
++            look(pages_, g0, g1);
++            look(mid_, p0, p1);
++        } else {
++            look(buckets_, p0, p1);
+         }
+         return any;
+     }
+@@ -147,27 +163,47 @@ public:
+ private:
+     static constexpr int kBucketShift = 20;      // buckets of 1 MiB of guest address
+     static constexpr uint64_t kWideBuckets = 64; // an entry or query covering 65 or more: wide_ / a walk
++    static constexpr int kPageShift = 12;        // small entries also by 4 KiB of guest address
++    static constexpr uint64_t kSmallPages = 4;   // an entry or query of up to this many pages is small
++    static constexpr size_t kKeepListed = 1024;  // completed entries the lists may keep beyond the pending ones
++    using Buckets = std::unordered_map<uint64_t, std::vector<uint32_t>>;
+     void AddToBuckets(uint32_t i) {
+         if (stamp_.size() < e_.size()) stamp_.resize(e_.size(), 0u);
+-        const Entry& e = e_[i];
++        Entry& e = e_[i];
++        e.listed = true;
+         const uint64_t p0 = e.addr >> kBucketShift, p1 = (e.addr + e.size - 1) >> kBucketShift;
+         if (p1 - p0 >= kWideBuckets) {
+             wide_.push_back(i);
+             return;
+         }
+         for (uint64_t p = p0; p <= p1; ++p) buckets_[p].push_back(i);
++        const uint64_t g0 = e.addr >> kPageShift, g1 = (e.addr + e.size - 1) >> kPageShift;
++        if (g1 - g0 < kSmallPages)
++            for (uint64_t g = g0; g <= g1; ++g) pages_[g].push_back(i);
++        else
++            for (uint64_t p = p0; p <= p1; ++p) mid_[p].push_back(i);
++    }
++    // The lists keep their capacity, but not those of addresses nothing is listed at any more once
++    // they are most of them.
++    static void ClearLists(Buckets& lists, size_t used) {
++        if (lists.size() > 4 * used + 4096) lists.clear();
++        else for (auto& [p, v] : lists) v.clear();
+     }
+-    // the buckets list exactly the pending entries (after Prune dropped some; the vectors keep
+-    // their capacity)
++    // The buckets then list exactly the pending entries.
+     void RebuildBuckets() {
+-        for (auto& [p, v] : buckets_) v.clear();
++        ClearLists(buckets_, live_.size());
++        ClearLists(pages_, live_.size());
++        ClearLists(mid_, live_.size());
+         wide_.clear();
++        for (Entry& e : e_) e.listed = false;
++        dead_listed_ = 0;
+         for (uint32_t i : live_) AddToBuckets(i);
+     }
+     struct Entry {
+         uint64_t addr, size, epoch, seq;
+         uint8_t tgt; // the target of its latest write
+         bool live;   // in live_: its latest write is pending
++        bool listed; // in the buckets (or wide_): pending, or completed since they were rebuilt
+     };
+     struct Key {
+         uint64_t addr, size;
+@@ -203,7 +239,10 @@ private:
+     std::unordered_map<Key, uint32_t, KeyHash> idx_;
+     std::vector<uint32_t> live_; // pending entries
+     std::vector<uint32_t> open_[kTargets]; // per target: entries whose latest write is in its open command buffer
+-    std::unordered_map<uint64_t, std::vector<uint32_t>> buckets_; // pending entries by 1 MiB
++    Buckets buckets_; // entries by 1 MiB
++    Buckets pages_;   // the small ones of them by 4 KiB
++    Buckets mid_;     // the others by 1 MiB
++    size_t dead_listed_ = 0; // listed entries that are not pending
+     std::vector<uint32_t> wide_;                                  // pending entries covering 65+ buckets
+     mutable std::vector<uint32_t> stamp_;                         // per entry: the query that saw it
+     mutable uint32_t gen_ = 0;
 diff --git a/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_resources.h b/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_resources.h
-index 6520b00..407543f 100644
+index 6520b00..2a1310f 100644
 --- a/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_resources.h
 +++ b/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_resources.h
 @@ -489,6 +489,9 @@ bool DecodeSampler(const uint32_t dwords[4], SamplerDesc* out);
@@ -8632,11 +10540,82 @@ index 6520b00..407543f 100644
  // Whether the GPU applies MTLSamplerDescriptor.lodBias (probed with one draw). When it does not,
  // the shaders add the S# LOD bias instead (gcn_profile::needs_sampler_lod_bias).
  bool SamplerAppliesLodBias(id<MTLDevice> dev);
+@@ -798,6 +801,14 @@ bool ReadVideoOutBufferBGRA8(const uint8_t* mem_base, uint64_t mem_size, uint64_
+                              uint32_t videoout_format, uint8_t* out, uint32_t out_row_bytes);
+ 
+ #ifdef __OBJC__
++// The largest mip levels of img that the sampled texture made of it leaves out, to save memory:
++// PS4_GNM_TEX_DROP_MIPS (0 to 2, default 0) for block compressed 2D textures with a full chain that stay
++// at least 256 texels wide and high. It depends on nothing but img, so that whoever views the texture
++// comes to the same number.
++uint32_t DroppedMips(const ImageDesc& img);
++// The same for a given setting.
++uint32_t DroppedMips(const ImageDesc& img, uint32_t want);
++
+ class TextureCache {
+ public:
+     TextureCache(id<MTLDevice> device, id<MTLCommandQueue> queue, uint8_t* mem_base, uint64_t mem_size);
+@@ -820,6 +831,7 @@ public:
+         SurfaceLayout layout;
+         uint32_t width = 0, height = 0, depth = 1, levels = 1, layers = 1, tex_type = 0;
+         uint32_t bytes_per_block = 0, block_width = 1, block_height = 1;
++        uint32_t dropped = 0; // DroppedMips: level m of the surface is level m - dropped of tex
+     };
+     id<MTLTexture> GetTextureForGpuUpload(const ImageDesc& img, uint64_t write_epoch, uint64_t upload_epoch,
+                                           GpuUpload* up);
+@@ -1157,6 +1169,7 @@ private:
+     // Sampled entries sorted by address, with the running maximum end of each prefix.
+     std::vector<std::pair<Entry*, uint64_t>> sampled_ranges_;
+     bool sampled_ranges_dirty_ = false;
++    void SampledRangesLocked(); // brings sampled_ranges_ up to date
+     // Address ranges of GPU-owned entries sorted by start, with the running maximum of their
+     // ends, for OverlapsGpuTexture. gpu_version_ changes whenever a GPU-owned entry is added,
+     // removed or resized (TrackLocked); the index is rebuilt when it was built for another
+@@ -1173,6 +1186,16 @@ private:
+     static constexpr uint32_t kHintShift = 26, kHintWords = 64;
+     mutable std::atomic<uint64_t> gpu_hint_[kHintWords] = {};
+     void HintAddLocked(uint64_t addr, uint64_t size) const;
++    // The exact addresses GPU-owned entries have had, as bits (never cleared: a stale or shared bit only
++    // costs the lookup). Every texture a draw samples is looked up as a color target and as a depth
++    // target, several times each, and nearly none is one: without the lock then.
++    static constexpr uint32_t kOwnedWords = 1024;
++    std::atomic<uint64_t> gpu_owned_[kOwnedWords] = {};
++    static uint32_t OwnedBit(uint64_t addr) { return (uint32_t)((addr >> 8) * 0x9e3779b97f4a7c15ull >> 48); }
++    bool MayOwn(uint64_t addr) const {
++        const uint32_t b = OwnedBit(addr);
++        return gpu_owned_[b >> 6].load(std::memory_order_acquire) >> (b & 63) & 1;
++    }
+     bool HintNear(uint64_t addr, uint64_t size) const;
+     uint64_t gpu_version_ = 0;
+     mutable uint64_t gpu_index_version_ = ~0ull;
 diff --git a/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_resources.mm b/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_resources.mm
-index fcc3869..d929323 100644
+index fcc3869..3f7b623 100644
 --- a/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_resources.mm
 +++ b/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_resources.mm
-@@ -1906,7 +1906,15 @@ MTLTextureSwizzleChannels ToMTLSwizzle(CompMapping m) {
+@@ -1717,6 +1717,22 @@ void SelectMipLevel(ImageDesc* img) {
+     img->num_levels = 1;
+ }
+ 
++uint32_t DroppedMips(const ImageDesc& img, uint32_t want) {
++    if (!want || !img.pixel.compressed || img.num_samples > 1 || img.num_levels < 5 ||
++        (img.mtl_texture_type != MTLTextureType2D && img.mtl_texture_type != MTLTextureType2DArray)) return 0;
++    uint32_t n = 0;
++    while (n < want && std::min(img.width, img.height) >> (n + 1) >= 256) ++n;
++    return n;
++}
++
++uint32_t DroppedMips(const ImageDesc& img) {
++    static const uint32_t want = [] {
++        const char* v = getenv("PS4_GNM_TEX_DROP_MIPS");
++        return v ? (uint32_t)std::clamp(atoi(v), 0, 2) : 0u;
++    }();
++    return DroppedMips(img, want);
++}
++
+ SurfaceDesc ImageDesc::ToSurfaceDesc() const {
+     return ToSurfaceDesc(sceKernelIsNeoMode() != 0);
+ }
+@@ -1906,7 +1922,15 @@ MTLTextureSwizzleChannels ToMTLSwizzle(CompMapping m) {
      return MTLTextureSwizzleChannelsMake(ToMTLSwz(m.r), ToMTLSwz(m.g), ToMTLSwz(m.b), ToMTLSwz(m.a));
  }
  
@@ -8652,7 +10631,7 @@ index fcc3869..d929323 100644
      MTLSamplerDescriptor* d = [MTLSamplerDescriptor new];
      d.minFilter = (MTLSamplerMinMagFilter)s.mtl_min_filter;
      d.magFilter = (MTLSamplerMinMagFilter)s.mtl_mag_filter;
-@@ -1914,7 +1922,7 @@ MTLSamplerDescriptor* MakeSamplerDescriptor(const SamplerDesc& s, bool compare)
+@@ -1914,7 +1938,7 @@ MTLSamplerDescriptor* MakeSamplerDescriptor(const SamplerDesc& s, bool compare)
      d.sAddressMode = (MTLSamplerAddressMode)s.mtl_address_s;
      d.tAddressMode = (MTLSamplerAddressMode)s.mtl_address_t;
      d.rAddressMode = (MTLSamplerAddressMode)s.mtl_address_r;
@@ -8661,7 +10640,7 @@ index fcc3869..d929323 100644
      d.borderColor = (MTLSamplerBorderColor)s.mtl_border_color;
      if (s.border_color_type == BorderColor::Custom && !compare) {
          if (d.sAddressMode == MTLSamplerAddressModeClampToBorderColor) d.sAddressMode = MTLSamplerAddressModeClampToEdge;
-@@ -1926,7 +1934,7 @@ MTLSamplerDescriptor* MakeSamplerDescriptor(const SamplerDesc& s, bool compare)
+@@ -1926,7 +1950,7 @@ MTLSamplerDescriptor* MakeSamplerDescriptor(const SamplerDesc& s, bool compare)
      if (compare) d.compareFunction = (MTLCompareFunction)s.mtl_compare;
      // The S# LOD bias (games bias detail textures down and blurred reflections up). Where the GPU
      // ignores it (SamplerAppliesLodBias) the renderer clears it and the shaders add it.
@@ -8670,7 +10649,7 @@ index fcc3869..d929323 100644
      d.supportArgumentBuffers = YES;
      return d;
  }
-@@ -1934,7 +1942,7 @@ MTLSamplerDescriptor* MakeSamplerDescriptor(const SamplerDesc& s, bool compare)
+@@ -1934,7 +1958,7 @@ MTLSamplerDescriptor* MakeSamplerDescriptor(const SamplerDesc& s, bool compare)
  bool SamplerAppliesLodBias(id<MTLDevice> dev) {
      // A sampler state with lodBias 1 reads the centre of a 2x2 level 0 target: level 1 if the GPU
      // adds the bias. Apple7 GPUs (M1) accept the property and ignore it; macOS before 26 has none.
@@ -8679,6 +10658,376 @@ index fcc3869..d929323 100644
      } else {
          return false;
      }
+@@ -3071,6 +3095,7 @@ struct TextureCache::Entry {
+     // Kept separately from sampled aliases so sampling cannot replace the cached attachment view.
+     id<MTLTexture> color_twin = nil;
+     bool dirty = true;
++    uint32_t dropped = 0;          // sampled: levels 0 to dropped - 1 are not in tex (DroppedMips)
+     uint64_t cpu_digest = 0;       // sampled: digest of guest bytes at last CPU/GPU-refresh upload
+     uint64_t cpu_check_epoch = 0;  // sampled: last cpu_submit_epoch_ verified against cpu_digest
+     uint64_t readable_bytes = 0;   // sampled: contiguous VM_PROT_READ bytes from address
+@@ -3384,7 +3409,11 @@ void TextureCache::TrackLocked(const Entry* e, int sign) {
+     if (sampled) sampled_ranges_dirty_ = true;
+     else {
+         ++gpu_version_;
+-        if (sign > 0) HintAddLocked(e->address, e->size);
++        if (sign > 0) {
++            HintAddLocked(e->address, e->size);
++            const uint32_t b = OwnedBit(e->address);
++            gpu_owned_[b >> 6].fetch_or(1ull << (b & 63), std::memory_order_release);
++        }
+     }
+     std::atomic<uint64_t>& count = sampled ? sampled_count_ : gpu_count_;
+     std::atomic<uint64_t>& bytes = sampled ? sampled_bytes_ : gpu_bytes_;
+@@ -3649,14 +3678,14 @@ bool TextureCache::UploadLockedImpl(Entry* e) {
+     if (!linear || avail < upload_size) {
+         lin.resize(upload_size);
+         if (!DetileSurface(e->surf, e->layout, upload, (size_t)avail, lin.data(),
+-                          lin.size(), 0, e->levels, true)) return false;
++                          lin.size(), e->dropped, e->levels - e->dropped, true)) return false;
+         upload = lin.data();
+     }
+     const bool is3d = e->tex_type == MTLTextureType3D;
+     bool complete = true;
+     id<MTLBuffer> priv_stg = nil;
+     id<MTLCommandBuffer> priv_cb = nil;
+-    id<MTLBlitCommandEncoder> priv_bl = nil;
++    id<MTLBlitCommandEncoder> priv_bl = nil; // never with dropped levels: sampled textures are not private
+     if (e->tex.storageMode == MTLStorageModePrivate) {
+         if (!queue_) return false;
+         priv_stg = [device_ newBufferWithBytes:upload length:upload_size options:MTLResourceStorageModeShared];
+@@ -3665,7 +3694,7 @@ bool TextureCache::UploadLockedImpl(Entry* e) {
+         priv_bl = [priv_cb blitCommandEncoder];
+         if (!priv_bl) return false;
+     }
+-    for (uint32_t m = 0; m < e->levels; ++m) {
++    for (uint32_t m = e->dropped; m < e->levels; ++m) {
+         const MipLayout& ml = e->layout.mips[m];
+         const uint32_t w = std::max(1u, e->width >> m), h = std::max(1u, e->height >> m);
+         const uint32_t row = ml.pitch * bpe;               // elements -> bytes (blocks for BCn)
+@@ -3741,7 +3770,7 @@ bool TextureCache::UploadLockedImpl(Entry* e) {
+             layers = std::min<uint32_t>(layers, (uint32_t)tex_slices);
+             for (uint32_t s = 0; s < layers; ++s) {
+                 [e->tex replaceRegion:MTLRegionMake2D(0, 0, w, copy_h)
+-                          mipmapLevel:m
++                          mipmapLevel:m - e->dropped
+                                 slice:s
+                             withBytes:upload + ml.offset + (size_t)s * img
+                           bytesPerRow:row
+@@ -4293,6 +4322,7 @@ id<MTLTexture> TextureCache::GetTextureImpl(const ImageDesc& img, const uint64_t
+         up->bytes_per_block = pf.bytes_per_block;
+         up->block_width = pf.block_width ? pf.block_width : 1;
+         up->block_height = pf.block_height ? pf.block_height : 1;
++        up->dropped = e->dropped;
+         e->dirty = false;
+         e->gpu_upload_epoch = gpu_epochs[1];
+         stats.uploads++;
+@@ -4377,6 +4407,7 @@ id<MTLTexture> TextureCache::GetTextureImpl(const ImageDesc& img, const uint64_t
+     e->layers = layers;
+     e->samples = img.num_samples;
+     e->swizzle = img.view_swizzle;
++    e->dropped = std::min(DroppedMips(img), levels - 1);
+     e->surf = sd;
+     e->dfmt = img.dfmt;
+     e->nfmt = img.nfmt;
+@@ -4386,10 +4417,10 @@ id<MTLTexture> TextureCache::GetTextureImpl(const ImageDesc& img, const uint64_t
+     MTLTextureDescriptor* td = [MTLTextureDescriptor new];
+     td.textureType = (MTLTextureType)img.mtl_texture_type;
+     td.pixelFormat = (MTLPixelFormat)img.pixel.mtl_format;
+-    td.width = width;
+-    td.height = height;
++    td.width = std::max(1u, width >> e->dropped);
++    td.height = std::max(1u, height >> e->dropped);
+     td.depth = depth;
+-    td.mipmapLevelCount = msaa ? 1 : levels;
++    td.mipmapLevelCount = msaa ? 1 : levels - e->dropped;
+     td.sampleCount = msaa ? img.num_samples : 1;
+     if (img.mtl_texture_type == MTLTextureTypeCube) td.arrayLength = 1;
+     else if (img.mtl_texture_type == MTLTextureTypeCubeArray) td.arrayLength = std::max(1u, layers / 6);
+@@ -4634,6 +4665,20 @@ id<MTLTexture> TextureCache::GetDepthTarget(const DepthTarget& db, id<MTLTexture
+     return TouchLocked(e), e->tex;
+ }
+ 
++void TextureCache::SampledRangesLocked() {
++    if (!sampled_ranges_dirty_) return;
++    sampled_ranges_.clear();
++    for (auto& kv : entries_)
++        if (kv.second->kind == Entry::Sampled) sampled_ranges_.emplace_back(kv.second, 0);
++    std::sort(sampled_ranges_.begin(), sampled_ranges_.end(), [](const auto& a, const auto& b) {
++        return a.first->address < b.first->address;
++    });
++    uint64_t max_end = 0;
++    for (auto& [e, prefix_end] : sampled_ranges_)
++        prefix_end = max_end = std::max(max_end, e->address + e->size);
++    sampled_ranges_dirty_ = false;
++}
++
+ void TextureCache::InvalidateRange(uint64_t addr, uint64_t size, bool include_rts, uint64_t write_epoch) {
+     // Whole-memory submission polling (OnSubmit): advance the submission epoch in O(1) without
+     // locking or walking every entry. Bound sampled textures lazily check their guest-memory
+@@ -4652,18 +4697,7 @@ void TextureCache::InvalidateRange(uint64_t addr, uint64_t size, bool include_rt
+         stats.invalidations++;
+     };
+     if (!include_rts) {
+-        if (sampled_ranges_dirty_) {
+-            sampled_ranges_.clear();
+-            for (auto& kv : entries_)
+-                if (kv.second->kind == Entry::Sampled) sampled_ranges_.emplace_back(kv.second, 0);
+-            std::sort(sampled_ranges_.begin(), sampled_ranges_.end(), [](const auto& a, const auto& b) {
+-                return a.first->address < b.first->address;
+-            });
+-            uint64_t max_end = 0;
+-            for (auto& [e, prefix_end] : sampled_ranges_)
+-                prefix_end = max_end = std::max(max_end, e->address + e->size);
+-            sampled_ranges_dirty_ = false;
+-        }
++        SampledRangesLocked();
+         auto it = std::lower_bound(sampled_ranges_.begin(), sampled_ranges_.end(), end,
+                                    [](const auto& range, uint64_t v) { return range.first->address < v; });
+         while (it != sampled_ranges_.begin() && (--it)->second > addr) {
+@@ -4707,35 +4741,34 @@ void TextureCache::InvalidateWrites(std::vector<WriteRange>& w) {
+             w[n++] = w[i];
+     }
+     w.resize(n);
+-    std::vector<uint64_t> max_end(n); // max end of w[0..i]
+-    for (size_t i = 0; i < n; ++i) max_end[i] = std::max(i ? max_end[i - 1] : 0, w[i].addr + w[i].size);
+     TimedLock lk(mutex_);
+-    for (auto& kv : entries_) {
+-        Entry* e = kv.second;
+-        if (e->kind != Entry::Sampled) continue;
+-        const uint64_t a = e->address, b = e->address + e->size;
+-        // ranges starting before the end of the texture, walked back while they can reach it
+-        size_t j = std::lower_bound(w.begin(), w.end(), b, [](const WriteRange& r, uint64_t v) { return r.addr < v; }) -
+-                   w.begin();
+-        while (j > 0 && max_end[j - 1] > a) {
+-            const WriteRange& r = w[--j];
+-            if (r.addr + r.size > a && e->gpu_upload_epoch <= r.epoch) {
+-                e->dirty = true;
+-                e->cpu_digest_valid = false;
+-                stats.invalidations++;
+-                break;
+-            }
++    // Per write, the textures it reaches, by the sorted index: this runs for every command buffer
++    // that completes (over 20 a frame), and walking every texture each time held the lock the
++    // encoder needs for as long.
++    SampledRangesLocked();
++    for (const WriteRange& r : w) {
++        auto it = std::lower_bound(sampled_ranges_.begin(), sampled_ranges_.end(), r.addr + r.size,
++                                   [](const auto& range, uint64_t v) { return range.first->address < v; });
++        while (it != sampled_ranges_.begin() && (--it)->second > r.addr) {
++            Entry* e = it->first;
++            if (e->address + e->size <= r.addr || e->gpu_upload_epoch > r.epoch) continue;
++            if (e->dirty && !e->cpu_digest_valid) continue; // already stale
++            e->dirty = true;
++            e->cpu_digest_valid = false;
++            stats.invalidations++;
+         }
+     }
+ }
+ 
+ id<MTLTexture> TextureCache::FindColorTarget(uint64_t address) const {
++    if (!MayOwn(address)) return nil;
+     TimedLock lk(mutex_);
+     const Entry* e = LastWrittenLocked(address, Entry::Color, [](const Entry*) { return true; });
+     return e ? (TouchLocked(e), e->tex) : nil;
+ }
+ 
+ id<MTLTexture> TextureCache::FindColorTarget(uint64_t address, uint32_t width, uint32_t height) const {
++    if (!MayOwn(address)) return nil;
+     TimedLock lk(mutex_);
+     const Entry* e = LastWrittenLocked(address, Entry::Color,
+                                        [&](const Entry* c) { return c->tex.width == width && c->tex.height == height; });
+@@ -4829,12 +4862,14 @@ id<MTLTexture> TextureCache::FindDepthSibling(const DepthTarget& db, id<MTLTextu
+ }
+ 
+ id<MTLTexture> TextureCache::FindDepthTarget(uint64_t address) const {
++    if (!MayOwn(address)) return nil;
+     TimedLock lk(mutex_);
+     const Entry* e = LastWrittenLocked(address, Entry::Depth, [](const Entry*) { return true; });
+     return e ? (TouchLocked(e), e->tex) : nil;
+ }
+ 
+ id<MTLTexture> TextureCache::FindDepthTarget(uint64_t address, uint32_t samples) const {
++    if (!MayOwn(address)) return nil;
+     TimedLock lk(mutex_);
+     const Entry* e = LastWrittenLocked(address, Entry::Depth,
+                                        [&](const Entry* c) { return c->tex.sampleCount == std::max(1u, samples); });
+@@ -4842,7 +4877,7 @@ id<MTLTexture> TextureCache::FindDepthTarget(uint64_t address, uint32_t samples)
+ }
+ 
+ bool TextureCache::DepthHoldsImage(const ImageDesc& img) const {
+-    if (img.pixel.compressed) return false;
++    if (img.pixel.compressed || !MayOwn(img.address)) return false;
+     TimedLock lk(mutex_);
+     const auto extent = [&](const Entry* c) { return c->width >= img.width && c->height >= img.height; };
+     const Entry* d = LastWrittenLocked(img.address, Entry::Depth, [&](const Entry* c) {
+diff --git a/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_thread_watch.h b/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_thread_watch.h
+new file mode 100644
+index 0000000..6d4c06d
+--- /dev/null
++++ b/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_thread_watch.h
+@@ -0,0 +1,161 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++//
++// Where the two threads every frame waits for (the encoder and the guest thread that submits) spend
++// their time, for the perf lines of the log: which processor cores they ran on, how fast the core was,
++// and which functions they were in. Instruments cannot attach to a game started with JIT on a phone, so
++// the log has to say it. PS4_GNM_THREAD_WATCH=0 turns it off.
++#pragma once
++
++#include <dlfcn.h>
++#include <mach/mach.h>
++#include <pthread.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <time.h>
++#include <unistd.h>
++
++#include <algorithm>
++#include <atomic>
++#include <map>
++#include <string>
++#include <thread>
++#include <vector>
++
++namespace ps4gnm {
++
++class ThreadWatch {
++public:
++    static constexpr int kCpus = 32, kSamples = 4096;
++
++    static bool Enabled() {
++        static const bool on = [] {
++            const char* e = getenv("PS4_GNM_THREAD_WATCH");
++            return !e || strcmp(e, "0") != 0;
++        }();
++        return on;
++    }
++
++    // Called by the watched thread, once.
++    void Attach() {
++        if (!Enabled() || port_.load(std::memory_order_relaxed)) return;
++        port_.store(pthread_mach_thread_np(pthread_self()), std::memory_order_release);
++        std::thread([this] { Sampler(); }).detach();
++    }
++
++    // Called by the watched thread now and then while it works: charges the time since the last call
++    // to the core it is on, and measures the core's clock once a second.
++    void Tick(bool resumed = false) {
++        if (!Enabled()) return;
++        const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++        size_t cpu = 0;
++        pthread_cpu_number_np(&cpu);
++        if (!resumed && last_) cpu_ns_[cpu % kCpus].fetch_add(now - last_, std::memory_order_relaxed);
++        last_ = now;
++        if (now - clock_at_ < 1000000000ull) return;
++        clock_at_ = now;
++        const double ghz = Clock();
++        ghz_sum_.store(ghz_sum_.load(std::memory_order_relaxed) + ghz, std::memory_order_relaxed);
++        ghz_n_.fetch_add(1, std::memory_order_relaxed);
++    }
++
++    // The time on each core and the clock since the last call; empty if there is none.
++    std::string TakeCores(double frames) {
++        std::string out;
++        char b[64];
++        for (int i = 0; i < kCpus; ++i)
++            if (const uint64_t ns = cpu_ns_[i].exchange(0, std::memory_order_relaxed)) {
++                snprintf(b, sizeof b, "%s%d: %.1f", out.empty() ? "" : ", ", i, (double)ns / 1e6 / frames);
++                out += b;
++            }
++        const uint32_t n = ghz_n_.exchange(0, std::memory_order_relaxed);
++        const double sum = ghz_sum_.exchange(0, std::memory_order_relaxed);
++        if (n) snprintf(b, sizeof b, " ms; clock %.2f GHz", sum / n), out += b;
++        return out;
++    }
++
++    // The functions the thread was in most since the last call, with their share of the samples.
++    std::string TakeHot(size_t top) {
++        const uint32_t n = std::min<uint32_t>(n_.load(std::memory_order_acquire), kSamples);
++        std::map<std::string, uint32_t> by;
++        for (uint32_t i = 0; i < n; ++i) by[Name(pcs_[i])]++;
++        n_.store(0, std::memory_order_release);
++        std::vector<std::pair<uint32_t, std::string>> v;
++        for (const auto& [name, c] : by) v.emplace_back(c, name);
++        std::sort(v.rbegin(), v.rend());
++        std::string out = std::to_string(n) + " samples";
++        for (size_t i = 0; i < v.size() && i < top; ++i) {
++            char b[16];
++            snprintf(b, sizeof b, "; %.1f%% ", 100.0 * v[i].first / n);
++            out += b + v[i].second;
++        }
++        return out;
++    }
++
++private:
++    std::atomic<mach_port_t> port_{MACH_PORT_NULL};
++    std::atomic<uint64_t> cpu_ns_[kCpus] = {};
++    std::atomic<double> ghz_sum_{0};
++    std::atomic<uint32_t> ghz_n_{0}, n_{0};
++    uint64_t pcs_[kSamples] = {};
++    uint64_t last_ = 0, clock_at_ = 0; // the watched thread's
++
++    // A chain of adds that depend on each other takes one cycle each.
++    static double Clock() {
++#if defined(__aarch64__)
++        uint64_t best = ~0ull;
++        for (int i = 0; i < 3; ++i) { // the shortest: without an interrupt
++            uint64_t x = 0;
++            const uint64_t t = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++            for (int k = 0; k < 1000; ++k)
++                __asm__ volatile("add %0, %0, #1\nadd %0, %0, #1\nadd %0, %0, #1\nadd %0, %0, #1\n"
++                                 "add %0, %0, #1\nadd %0, %0, #1\nadd %0, %0, #1\nadd %0, %0, #1\n" : "+r"(x));
++            best = std::min(best, clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t);
++        }
++        return best ? 8000.0 / (double)best : 0;
++#else
++        return 0;
++#endif
++    }
++
++    void Sampler() {
++        pthread_setname_np("GNM Thread Watch");
++        pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0); // lower: its timer is late by several samples
++#if defined(__aarch64__)
++        const mach_port_t port = port_.load(std::memory_order_acquire);
++        for (;;) {
++            usleep(9700); // no multiple of a frame
++            thread_basic_info_data_t bi;
++            mach_msg_type_number_t c = THREAD_BASIC_INFO_COUNT;
++            if (thread_info(port, THREAD_BASIC_INFO, (thread_info_t)&bi, &c) != KERN_SUCCESS) return; // it ended
++            if (bi.run_state != TH_STATE_RUNNING) continue;
++            arm_thread_state64_t st;
++            c = ARM_THREAD_STATE64_COUNT;
++            if (thread_get_state(port, ARM_THREAD_STATE64, (thread_state_t)&st, &c) != KERN_SUCCESS) return;
++            const uint32_t n = n_.load(std::memory_order_acquire);
++            if (n >= kSamples) continue;
++            pcs_[n] = (uint64_t)arm_thread_state64_get_pc(st);
++            uint32_t expected = n;
++            n_.compare_exchange_strong(expected, n + 1, std::memory_order_acq_rel); // fails if just taken
++        }
++#endif
++    }
++
++    // Function (or module+offset where the symbols are stripped) of a program address.
++    static std::string Name(uint64_t pc) {
++        Dl_info di;
++        if (!dladdr((void*)pc, &di) || !di.dli_fname) return "translated code";
++        const char* slash = strrchr(di.dli_fname, '/');
++        const std::string module = slash ? slash + 1 : di.dli_fname;
++        char b[32];
++        if (di.dli_sname && di.dli_saddr) {
++            snprintf(b, sizeof b, "+0x%llx ", (unsigned long long)((uint64_t)di.dli_saddr - (uint64_t)di.dli_fbase));
++            return module + b + std::string(di.dli_sname).substr(0, 60);
++        }
++        snprintf(b, sizeof b, "+0x%llx", (unsigned long long)((pc - (uint64_t)di.dli_fbase) & ~0xffull));
++        return module + b;
++    }
++};
++
++} // namespace ps4gnm
 diff --git a/pkg/runtime/modules/libSceIme/ps4_ime_ui.m b/pkg/runtime/modules/libSceIme/ps4_ime_ui.m
 index 3505336..4d06348 100644
 --- a/pkg/runtime/modules/libSceIme/ps4_ime_ui.m
@@ -10130,10 +12479,10 @@ index e4062fb..bb79dbb 100644
      uint64_t epoch_ns;  // the guest vblank timeline (ps4_vblank_clock.h)
 diff --git a/pkg/translate/translate.go b/pkg/translate/translate.go
 new file mode 100644
-index 0000000..f0567c9
+index 0000000..46f78aa
 --- /dev/null
 +++ b/pkg/translate/translate.go
-@@ -0,0 +1,80 @@
+@@ -0,0 +1,85 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
 +// Package translate recompiles a title on the device that runs it: from its executable to the
@@ -10178,6 +12527,11 @@ index 0000000..f0567c9
 +	}
 +	bindings := emitter.ResolveImports(loaded, modules)
 +	elfloader.ApplyImportBindings(loaded, bindings)
++	if loaded.Relocatable {
++		if err := emitter.Rebase(loaded, modules, bindings, emitter.ProgramBase); err != nil {
++			return err
++		}
++	}
 +	progress(0.02)
 +
 +	d, err := disasm.NewDisassembler(loaded)
@@ -10214,6 +12568,80 @@ index 0000000..f0567c9
 +	progress(1)
 +	return nil
 +}
+diff --git a/tests/gnm_metal_test/sampled_upload.mm b/tests/gnm_metal_test/sampled_upload.mm
+index 1c0e56a..3c06f5f 100644
+--- a/tests/gnm_metal_test/sampled_upload.mm
++++ b/tests/gnm_metal_test/sampled_upload.mm
+@@ -74,6 +74,60 @@ static void CheckMipsAndSlices(id<MTLDevice> device, id<MTLCommandQueue> queue)
+     }
+ }
+ 
++// PS4_GNM_TEX_DROP_MIPS=1 (set by main): a large block compressed texture leaves out its largest level,
++// and every level it keeps has the contents of the next one of the surface.
++static void CheckDroppedMips(id<MTLDevice> device, id<MTLCommandQueue> queue) {
++    using namespace ps4gnm;
++    for (const TileMode mode : {TileMode::DisplayLinearAligned, TileMode::Thin1DThin}) {
++        for (const uint32_t slices : {1u, 3u}) {
++            ImageDesc image;
++            image.valid = true; image.address = 65536;
++            image.width = image.pitch = 1024; image.height = 512; image.depth = 1;
++            image.num_layers = image.layout_layers = slices;
++            image.num_levels = 11;
++            image.last_level = 10;
++            image.type = slices > 1 ? ImageType::Color2DArray : ImageType::Color2D;
++            image.mtl_texture_type = slices > 1 ? MTLTextureType2DArray : MTLTextureType2D;
++            image.tile_mode = mode;
++            image.dfmt = DataFormat::FormatBc1; image.nfmt = NumberFormat::Unorm;
++            image.pixel = GetPixelFormat(image.dfmt, image.nfmt);
++            Check(DroppedMips(image) == 1 && DroppedMips(image, 0) == 0, "dropped level count incorrect");
++            const SurfaceDesc surface = image.ToSurfaceDesc();
++            SurfaceLayout layout;
++            Check(ComputeSurfaceLayout(surface, &layout), "dropped level layout unavailable");
++            std::vector<uint8_t> memory(image.address + layout.total_size), linear(layout.total_size);
++            for (size_t i = image.address; i < memory.size(); ++i) memory[i] = (i * 13 + i / 257) & 255;
++            Check(DetileSurface(surface, layout, memory.data() + image.address, layout.total_size, linear.data(),
++                                linear.size(), 0, image.num_levels, true), "reference detile failed");
++            TextureCache cache(device, queue, memory.data(), memory.size());
++            for (int pass = 0; pass < 2; ++pass) {
++                id<MTLTexture> texture = cache.GetTexture(image);
++                Check(texture && texture.width == 512 && texture.height == 256 && texture.mipmapLevelCount == 10,
++                      "dropped level texture has the wrong size");
++                for (unsigned mip = 1; mip < image.num_levels; ++mip) {
++                    const unsigned w = std::max(1u, image.width >> mip), h = std::max(1u, image.height >> mip);
++                    const unsigned row = (w + 3) / 4 * 8, rows = (h + 3) / 4;
++                    std::vector<uint8_t> px(row * rows);
++                    const MipLayout& ml = layout.mips[mip];
++                    for (unsigned slice = 0; slice < slices; ++slice) {
++                        [texture getBytes:px.data() bytesPerRow:row bytesPerImage:row * rows
++                               fromRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:mip - 1 slice:slice];
++                        for (unsigned y = 0; y < rows; ++y)
++                            Check(memcmp(px.data() + y * row, linear.data() + ml.offset +
++                                         (size_t)(slice * ml.height + y) * ml.pitch * 8, row) == 0,
++                                  "a kept level has the wrong contents");
++                    }
++                }
++            }
++            Check(cache.stats.misses == 1 && cache.stats.hits == 1, "the smaller texture must be found again");
++            image.width = image.pitch = 256; image.height = 256; image.num_levels = 9;
++            Check(DroppedMips(image) == 0, "a small texture must stay whole");
++            image.width = image.height = image.pitch = 1024; image.num_levels = 1;
++            Check(DroppedMips(image) == 0, "a texture without smaller levels must stay whole");
++        }
++    }
++}
++
+ static void CheckRangeInvalidation(id<MTLDevice> device, id<MTLCommandQueue> queue) {
+     using namespace ps4gnm;
+     std::vector<uint8_t> memory(1 << 20);
+@@ -159,6 +213,8 @@ int main() {
+         }
+         id<MTLCommandQueue> queue = [device newCommandQueue];
+         NSError* error = nil;
++        setenv("PS4_GNM_TEX_DROP_MIPS", "1", 1); // read once; the other textures here are not compressed
++        CheckDroppedMips(device, queue);
+         id<MTLLibrary> library = [device newLibraryWithSource:@"#include <metal_stdlib>\n"
+             "using namespace metal;\n"
+             "kernel void pixels(texture2d<float, access::read> src [[texture(0)]], "
 diff --git a/tests/gnm_metal_test/sampler_lod_bias.mm b/tests/gnm_metal_test/sampler_lod_bias.mm
 index 04e27f9..f21b7f7 100644
 --- a/tests/gnm_metal_test/sampler_lod_bias.mm

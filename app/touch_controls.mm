@@ -69,18 +69,28 @@ CGPoint Push(CGPoint from, CGPoint to, CGFloat reach) {
 @interface TouchPiece : UIView
 @property(nonatomic, copy) NSString* name;
 - (void)letGo;
+- (BOOL)busy;  // a finger is on it
 @end
+
+@interface TouchControls ()
+- (void)touched;
+@end
+
 @implementation TouchPiece
 - (void)layoutSubviews {
   [super layoutSubviews];
   self.layer.cornerRadius = std::min(CGRectGetWidth(self.bounds), CGRectGetHeight(self.bounds)) / 2;
 }
 - (void)letGo {}
+- (BOOL)busy { return NO; }
+// A finger came or went.
+- (void)noteTouch {
+  if ([self.superview isKindOfClass:TouchControls.class]) [(TouchControls*)self.superview touched];
+}
 @end
 
 @interface TouchStick : TouchPiece
 - (instancetype)initWithName:(NSString*)name right:(BOOL)right;
-- (BOOL)busy;
 - (void)push:(CGPoint)push;
 @end
 @implementation TouchStick {
@@ -122,6 +132,7 @@ CGPoint Push(CGPoint from, CGPoint to, CGFloat reach) {
 - (void)touchesBegan:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
   if (!_finger) {
     _finger = touches.anyObject;
+    [self noteTouch];
     [self follow];
   }
 }
@@ -129,7 +140,9 @@ CGPoint Push(CGPoint from, CGPoint to, CGFloat reach) {
   if (_finger && [touches containsObject:_finger]) [self follow];
 }
 - (void)touchesEnded:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
-  if (_finger && [touches containsObject:_finger]) [self letGo];
+  if (!_finger || ![touches containsObject:_finger]) return;
+  [self letGo];
+  [self noteTouch];
 }
 - (void)touchesCancelled:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
   [self touchesEnded:touches withEvent:event];
@@ -191,6 +204,7 @@ CGPoint Push(CGPoint from, CGPoint to, CGFloat reach) {
 - (void)touchesBegan:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
   if (_finger) return;
   _finger = touches.anyObject;
+  [self noteTouch];
   _start = [_finger locationInView:self.superview];
   [self setDown:_button == PORT_PAD_L2 && port_settings::TapToAim() ? !_down : YES];
 }
@@ -210,9 +224,13 @@ CGPoint Push(CGPoint from, CGPoint to, CGFloat reach) {
   _finger = nil;
   if (_button != PORT_PAD_L2 || !port_settings::TapToAim()) [self setDown:NO];
   [self stopLooking];
+  [self noteTouch];
 }
+- (BOOL)busy { return _finger != nil; }
 - (void)touchesCancelled:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
-  if (_finger && [touches containsObject:_finger]) [self letGo];
+  if (!_finger || ![touches containsObject:_finger]) return;
+  [self letGo];
+  [self noteTouch];
 }
 - (void)stopLooking {
   if (_looking && ![self.look busy]) [self.look push:CGPointZero];
@@ -238,6 +256,7 @@ CGPoint Push(CGPoint from, CGPoint to, CGFloat reach) {
 - (instancetype)initWithFrame:(CGRect)frame {
   if ((self = [super initWithFrame:frame])) {
     self.multipleTouchEnabled = YES;
+    _idleTime = 5;
     _pieces = [NSMutableDictionary dictionary];
     _saved = [[NSUserDefaults.standardUserDefaults dictionaryForKey:kLayout] mutableCopy]
         ?: [NSMutableDictionary dictionary];
@@ -268,7 +287,7 @@ CGPoint Push(CGPoint from, CGPoint to, CGFloat reach) {
 }
 
 - (void)settingsChanged {
-  self.alpha = port_settings::TouchOpacity();
+  [self touched];
   [self releaseAll];
   [self setNeedsLayout];
 }
@@ -276,6 +295,7 @@ CGPoint Push(CGPoint from, CGPoint to, CGFloat reach) {
 - (void)releaseAll {
   for (TouchPiece* piece in _pieces.allValues) [piece letGo];
   PortTouchReset();
+  [self touched];
 }
 
 - (void)willMoveToWindow:(UIWindow*)window {
@@ -283,7 +303,56 @@ CGPoint Push(CGPoint from, CGPoint to, CGFloat reach) {
   if (!window) [self releaseAll];
 }
 
+- (void)didMoveToWindow {
+  [super didMoveToWindow];
+  [self touched];
+}
+
+// MARK: Fading out
+
+- (void)setHidden:(BOOL)hidden {
+  [super setHidden:hidden];
+  [self touched];
+}
+- (void)setHidesWhenIdle:(BOOL)hides {
+  _hidesWhenIdle = hides;
+  [self touched];
+}
+
+// Shows the controls and counts from the start.
+- (void)touched {
+  [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(fade) object:nil];
+  _faded = NO;
+  const CGFloat alpha = port_settings::TouchOpacity();
+  if (self.alpha != alpha) {
+    [UIView animateWithDuration:self.window ? 0.12 : 0 delay:0
+                        options:UIViewAnimationOptionAllowUserInteraction | UIViewAnimationOptionBeginFromCurrentState
+                     animations:^{ self.alpha = alpha; } completion:nil];
+  }
+  if (_hidesWhenIdle && !_arranging && self.window && !self.hidden && port_settings::HideTouchWhenIdle()) {
+    [self performSelector:@selector(fade) withObject:nil afterDelay:_idleTime inModes:@[ NSRunLoopCommonModes ]];
+  }
+}
+
+- (void)fade {
+  if (UIAccessibilityIsVoiceOverRunning()) return;
+  for (TouchPiece* piece in _pieces.allValues) {
+    if (piece.busy) return;  // counts again when the finger leaves
+  }
+  _faded = YES;
+  [UIView animateWithDuration:0.4 delay:0
+                      options:UIViewAnimationOptionAllowUserInteraction | UIViewAnimationOptionBeginFromCurrentState
+                   animations:^{ self.alpha = 0; } completion:nil];
+}
+
 - (UIView*)hitTest:(CGPoint)point withEvent:(UIEvent*)event {
+  if (_faded) {  // UIKit finds nothing in a view without alpha
+    if (self.hidden || !self.userInteractionEnabled || ![self pointInside:point withEvent:event]) return nil;
+    for (NSString* name in @[ @"Move", @"Look" ]) {
+      if (CGRectContainsPoint(_pieces[name].frame, point)) return _pieces[name];
+    }
+    return self;
+  }
   UIView* hit = [super hitTest:point withEvent:event];
   if (_arranging) return hit;
   return hit == self ? nil : hit;  // the rest of the screen belongs to what is below
@@ -357,6 +426,7 @@ CGPoint Push(CGPoint from, CGPoint to, CGFloat reach) {
 - (void)setArranging:(BOOL)arranging {
   [self releaseAll];
   _arranging = arranging;
+  [self touched];
   _dragged = nil;
   _finger = nil;
   for (TouchPiece* piece in _pieces.allValues) {
@@ -375,7 +445,8 @@ CGPoint Push(CGPoint from, CGPoint to, CGFloat reach) {
 
 // While arranging the controls take no touches themselves, so their touches arrive here.
 - (void)touchesBegan:(NSSet<UITouch*>*)touches withEvent:(UIEvent*)event {
-  if (!_arranging || _finger) return;
+  if (!_arranging) return [self touched];
+  if (_finger) return;
   UITouch* touch = touches.anyObject;
   const CGPoint at = [touch locationInView:self];
   for (TouchPiece* piece in self.subviews.reverseObjectEnumerator) {

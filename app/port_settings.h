@@ -2,6 +2,11 @@
 #pragma once
 #import <UIKit/UIKit.h>
 
+// Runs its action at once for VoiceOver, Voice Control and other assistive presses, which otherwise
+// arrive as an imitated touch that the launcher's own run loop can miss.
+@interface LauncherButton : UIButton
+@end
+
 namespace port_settings {
 // Hands the saved options to the engine through its environment variables. Call before it starts.
 void Apply();
@@ -16,6 +21,7 @@ int RecommendedPreset();  // from this device's memory
 NSArray<UIView*>* ControllerRows();
 // Touch controls. kTouchChanged is posted when one of these changes.
 extern NSString* const kTouchChanged;
+bool HideTouchWhenIdle();
 double TouchOpacity();
 double TouchSize();
 bool TapToAim();

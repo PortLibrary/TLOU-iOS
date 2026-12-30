@@ -9,7 +9,7 @@ int main(int, char** v) { @autoreleasepool {
     printf("%s remembered folder after a restart\n", ok && none ? "ok  " : "FAIL");
     return !(ok && none);
   }
-  NSDictionary* want = @{@"good":@2,@"good-557-signed":@1,@"nested":@2,@"mixed":@2,@"packed":@1,@"good/build":@2,@"good/build/ps4/main":@2,@"good/sce_sys":@2,@"empty-archive":@1,@"headers-only":@1,@"updated":@1,@"other":@1,@"encrypted":@1,@"damaged":@1,@"broken-sfo":@1,@"no-sfo":@1,@"empty":@1};
+  NSDictionary* want = @{@"good":@2,@"good-557-signed":@1,@"usa-552":@2,@"japan-554":@2,@"europe-556":@2,@"europe-557":@2,@"asia-559":@2,@"left-behind":@1,@"nested":@2,@"mixed":@2,@"packed":@1,@"good/build":@2,@"good/build/ps4/main":@2,@"good/sce_sys":@2,@"empty-archive":@1,@"headers-only":@1,@"updated":@1,@"other":@1,@"encrypted":@1,@"damaged":@1,@"broken-sfo":@1,@"no-sfo":@1,@"empty":@1};
   for (NSString* n in [want.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
     GameCheck c = CheckGame([root URLByAppendingPathComponent:n isDirectory:YES]); bool ok = int(c.state) == [want[n] intValue]; bad += !ok;
     printf("%s %-16s %s\n", ok ? "ok  " : "FAIL", n.UTF8String, c.message.UTF8String); }
