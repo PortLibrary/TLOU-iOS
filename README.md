@@ -12,7 +12,9 @@ Work in progress. The PS4 version of The Last of Us Remastered, recompiled to na
 - **FPS counter:** a small one in the corner, if you want it. Green, amber or red shows how close the game is to its frame rate.
 - **Controls:** touch controls you can move, or a game controller. The buttons hide after 5 seconds without a touch, and a touch brings them back. You can turn this off in **Settings > Controller**.
 
-> This repository has no game, no game code and no IPA. You need a dump of your own copy.
+**[Download the IPA](https://github.com/PortLibrary/TLOU-iOS/releases/latest)**, or build it yourself as shown below.
+
+> Neither this repository nor the IPA has the game or any of its code. You need a dump of your own copy.
 
 ## Status
 
@@ -24,6 +26,8 @@ Work in progress. The PS4 version of The Last of Us Remastered, recompiled to na
 | Other iPhones and iPads | Not tested |
 
 Version 0.9.3 does about 15% less processor work per frame in a load test on a Mac. The gain on an iPhone has not been measured yet.
+
+Version 0.9.4 adds a **540p** resolution. In a made-up load test on a Mac it cut the graphics work from 31 to 13 ms per frame. It has not been tried with the game on an iPhone yet: some effects may look wrong, and because the processor is busy too, the frame rate will rise by less than that.
 
 The game needs several gigabytes of memory, so it may not fit on devices with less than the 12 GB of the iPhone 17 Pro. It also needs 6 GB of address space in one piece; a special layout for the little that a free signing account gives has only been tested on a Mac. Settings has an **iPhone check** that measures both.
 
@@ -55,7 +59,7 @@ scripts/build-jit.sh    # builds the pairing library and downloads StikJIT
 bash app/build.sh device
 ```
 
-The IPA lands in `app/out/`. Install it with your usual sideloading tool, signed with a development certificate so that JIT can be enabled. Keep the app extension (**JITHelper**) when your tool asks about extensions: it turns JIT on.
+The IPA lands in `app/out/`. Install it with your usual sideloading tool, signed with a development certificate so that JIT can be enabled. This also goes for the IPA from Releases. Keep the app extension (**JITHelper**) when your tool asks about extensions: it turns JIT on.
 
 ### Without JIT
 
@@ -86,17 +90,18 @@ After that, **PLAY** turns JIT on. This works on an iPhone 17 Pro. On older vers
 | | Low | Balanced | High |
 |---|---|---|---|
 | Frame rate | 30 FPS | 60 FPS | 60 FPS |
+| Resolution | 540p | 1080p | 1080p |
 | MetalFX upscaling | Off | Off | On |
 | Texture filtering | Off | 4x at most | The game's own |
 | Texture size | Half | Half | Full |
 | Graphics memory | Save | Save | Normal |
 | Console mode | PS4 | PS4 | PS4 |
 
-The game always draws at 1080p, also with Low. On an iPhone 17 Pro, start with 30 FPS, upscaling off and texture size Half.
+540p is experimental. It draws a quarter of the pixels and looks softer. The game itself still works at 1080p, and the engine keeps its screen-size pictures at half the width and height. If something looks wrong, set **Resolution** to 1080p. Devices with 8 GB of memory start at Low, so at 540p.
 
 ## Changes to the engine
 
-`patches/engine.patch` holds the iOS port of the runtime: the screen, audio session, touch input, dialogs and networking. It adds a frame rate limit (`PS4_FPS_LIMIT`) and a texture filtering limit (`PS4_MAX_ANISO`). The translator can now run inside the app: `pkg/a64asm` assembles the translated code without a compiler, `pkg/translate` ties the steps together, and `recomp_program.c` loads the result, up to 1 GB of code. It also fixes two problems seen in PlayCover:
+`patches/engine.patch` holds the iOS port of the runtime: the screen, audio session, touch input, dialogs and networking. It adds a frame rate limit (`PS4_FPS_LIMIT`), a texture filtering limit (`PS4_MAX_ANISO`) and the 540p mode (`PS4_GNM_HALF_TARGETS`). The translator can now run inside the app: `pkg/a64asm` assembles the translated code without a compiler, `pkg/translate` ties the steps together, and `recomp_program.c` loads the result, up to 1 GB of code. It also fixes two problems seen in PlayCover:
 
 - Audio could block forever while starting, so the first picture never appeared.
 - Some shaders failed to compile because iOS has no shader logging.

@@ -1,8 +1,43 @@
+diff --git a/3rdparty/gcn-recompiler/include/gcn_recompiler.h b/3rdparty/gcn-recompiler/include/gcn_recompiler.h
+index b0def13..0f09db1 100644
+--- a/3rdparty/gcn-recompiler/include/gcn_recompiler.h
++++ b/3rdparty/gcn-recompiler/include/gcn_recompiler.h
+@@ -152,6 +152,10 @@ typedef struct gcn_profile {
+                                                          table of T#s a shader reads, its first n are
+                                                          bound (an index past them reads 0, as all
+                                                          of them do with 0) */
++    bool half_targets;                                /* false; true: gcn_push_data.half_images says
++                                                         which images and whether the attachments of
++                                                         the pass have half the width and height the
++                                                         shader expects */
+ } gcn_profile;
+ 
+ /* supports_expanded_vertex_params: vertex k (0..2) of the primitive's per-vertex parameter at
+@@ -667,7 +671,11 @@ typedef struct gcn_push_data {
+     uint32_t buf_sizes[GCN_MAX_BUFFERS];
+     float point_size; /* pixels: PA_SU_POINT_SIZE clamped by PA_SU_POINT_MINMAX; read by a VS that writes none */
+     uint32_t object_id; /* register 0xC248 (Neo); read by a PS with fs.obj_prim_id */
++    /* only read with profile.half_targets: bit i (below GCN_HALF_IMAGES) = image i of the stage is
++     * bound at half its width and height; bit GCN_HALF_IMAGES (of 64) = so are the attachments of the pass */
++    uint32_t half_images[2];
+ } gcn_push_data;
++#define GCN_HALF_IMAGES 63
+ 
+ /* ---- Draw-time helpers ------------------------------------------------------------------- */
+ 
 diff --git a/3rdparty/gcn-recompiler/src/api/gcn_recompiler.cpp b/3rdparty/gcn-recompiler/src/api/gcn_recompiler.cpp
-index 53ca3d7..fa28342 100644
+index 53ca3d7..50d9d79 100644
 --- a/3rdparty/gcn-recompiler/src/api/gcn_recompiler.cpp
 +++ b/3rdparty/gcn-recompiler/src/api/gcn_recompiler.cpp
-@@ -1688,7 +1688,18 @@ GCN_API int gcn_shader_find_compatible_flat(const gcn_shader* const* list, uint3
+@@ -90,6 +90,7 @@ Profile ToProfile(const gcn_profile& p) {
+     r.emulate_absent_lanes = p.emulate_absent_lanes;
+     r.lower_lane_pointers = p.lower_lane_pointers;
+     r.open_table_entries = static_cast<u8>(std::min<u32>(p.open_table_entries, MaxImageTableEntries));
++    r.half_targets = p.half_targets;
+     r.needs_lds_barriers = p.needs_lds_barriers;
+     r.needs_buffer_offsets = p.needs_buffer_offsets;
+     r.needs_buffer_bounds_checks = p.needs_buffer_bounds_checks;
+@@ -1688,7 +1689,18 @@ GCN_API int gcn_shader_find_compatible_flat(const gcn_shader* const* list, uint3
          if (!ToRuntimeInfo(*runtime, rt, nullptr)) {
              return -1;
          }
@@ -22,6 +57,12 @@ index 53ca3d7..fa28342 100644
          tmp.user_data = std::span<const u32>(ud);
          tmp.flattened_ud_buf.assign(flatbuf, flatbuf + base->info.srt_info.flattened_bufsize_dw);
          const StageSpecialization spec(tmp, rt, base->profile, Backend::Bindings{});
+@@ -1972,3 +1984,5 @@ static_assert(GCN_MAX_BUFFERS == Shader::NUM_BUFFERS, "gcn_push_data.buf_sizes s
+ static_assert(offsetof(gcn_push_data, buf_sizes) == 56, "push block layout (DefinePushDataBlock)");
+ static_assert(offsetof(gcn_push_data, point_size) == 56 + 4 * GCN_MAX_BUFFERS, "push block layout (point_size)");
+ static_assert(offsetof(gcn_push_data, object_id) == 60 + 4 * GCN_MAX_BUFFERS, "push block layout (object_id)");
++static_assert(offsetof(gcn_push_data, half_images) == 64 + 4 * GCN_MAX_BUFFERS, "push block layout (half_images)");
++static_assert(GCN_HALF_IMAGES == Shader::PushData::HalfTargetBit, "half_images bits");
 diff --git a/3rdparty/gcn-recompiler/src/api/gcn_shader_cache.cpp b/3rdparty/gcn-recompiler/src/api/gcn_shader_cache.cpp
 index f781d85..4682502 100644
 --- a/3rdparty/gcn-recompiler/src/api/gcn_shader_cache.cpp
@@ -61,6 +102,238 @@ index 4ee168d..a47dae5 100644
 +    gcn_shader& operator=(const gcn_shader&) = delete;
 +    ~gcn_shader() { delete scratch_info.load(); }
  };
+diff --git a/3rdparty/gcn-recompiler/src/shader_recompiler/backend/spirv/emit_spirv_context_get_set.cpp b/3rdparty/gcn-recompiler/src/shader_recompiler/backend/spirv/emit_spirv_context_get_set.cpp
+index 79b18b3..b309b92 100644
+--- a/3rdparty/gcn-recompiler/src/shader_recompiler/backend/spirv/emit_spirv_context_get_set.cpp
++++ b/3rdparty/gcn-recompiler/src/shader_recompiler/backend/spirv/emit_spirv_context_get_set.cpp
+@@ -150,9 +150,18 @@ Id EmitGetAttribute(EmitContext& ctx, IR::Attribute attr, u32 comp, u32 index) {
+         return ctx.OpLoad(ctx.F32[1],
+                           ctx.OpAccessChain(ctx.input_f32, ctx.gl_in, ctx.ConstU32(index),
+                                             ctx.ConstU32(0U), ctx.ConstU32(comp)));
+-    case IR::Attribute::FragCoord:
+-        return ctx.OpLoad(ctx.F32[1],
+-                          ctx.OpAccessChain(ctx.input_f32, ctx.frag_coord, ctx.ConstU32(comp)));
++    case IR::Attribute::FragCoord: {
++        const Id coord{ctx.OpLoad(
++            ctx.F32[1], ctx.OpAccessChain(ctx.input_f32, ctx.frag_coord, ctx.ConstU32(comp)))};
++        if (!ctx.profile.half_targets || comp > 1) {
++            return coord;
++        }
++        // the middle of the 2x2 pixels of the full size that the pixel stands for
++        return ctx.OpFMul(
++            ctx.F32[1], coord,
++            ctx.OpConvertUToF(ctx.F32[1], ctx.OpIAdd(ctx.U32[1], ctx.HalfBit(PushData::HalfTargetBit),
++                                                     ctx.ConstU32(1U))));
++    }
+     case IR::Attribute::TessellationEvaluationPointU:
+         return ctx.OpLoad(ctx.F32[1],
+                           ctx.OpAccessChain(ctx.input_f32, ctx.tess_coord, ctx.u32_zero_value));
+diff --git a/3rdparty/gcn-recompiler/src/shader_recompiler/backend/spirv/emit_spirv_image.cpp b/3rdparty/gcn-recompiler/src/shader_recompiler/backend/spirv/emit_spirv_image.cpp
+index 4b620ba..8ace5b6 100644
+--- a/3rdparty/gcn-recompiler/src/shader_recompiler/backend/spirv/emit_spirv_image.cpp
++++ b/3rdparty/gcn-recompiler/src/shader_recompiler/backend/spirv/emit_spirv_image.cpp
+@@ -60,6 +60,42 @@ static Id PadImageOperand(EmitContext& ctx, Id operand, AmdGpu::ImageType image_
+     return operand;
+ }
+ 
++// PS4Recomp (Profile::half_targets): 1 when the image is bound at half its width and height, else 0;
++// invalid for images that never are.
++static Id HalfImage(EmitContext& ctx, u32 handle) {
++    const u32 index = handle & 0xFFFF;
++    const auto type = ctx.images[index].view_type;
++    if (!ctx.profile.half_targets || index >= PushData::HalfTargetBit ||
++        (type != AmdGpu::ImageType::Color2D && type != AmdGpu::ImageType::Color2DArray)) {
++        return Id{};
++    }
++    return ctx.HalfBit(index);
++}
++
++// x and y of an integer vector shifted by `half` (left: to the full size, right: to the half size)
++static Id ShiftXY(EmitContext& ctx, Id v, u32 comps, Id half, bool left) {
++    std::array<Id, 4> c{};
++    for (u32 i = 0; i < comps; ++i) {
++        c[i] = ctx.OpCompositeExtract(ctx.U32[1], v, i);
++        if (i < 2) {
++            c[i] = left ? ctx.OpShiftLeftLogical(ctx.U32[1], c[i], half)
++                        : ctx.OpShiftRightLogical(ctx.U32[1], c[i], half);
++        }
++    }
++    return comps == 2 ? ctx.OpCompositeConstruct(ctx.U32[2], c[0], c[1])
++           : comps == 3 ? ctx.OpCompositeConstruct(ctx.U32[3], c[0], c[1], c[2])
++                        : ctx.OpCompositeConstruct(ctx.U32[4], c[0], c[1], c[2], c[3]);
++}
++
++static Id HalfTexel(EmitContext& ctx, u32 handle, Id coords) {
++    const Id half = HalfImage(ctx, handle);
++    if (!Sirit::ValidId(half)) {
++        return coords;
++    }
++    const bool array = ctx.images[handle & 0xFFFF].view_type == AmdGpu::ImageType::Color2DArray;
++    return ShiftXY(ctx, coords, array ? 3 : 2, half, false);
++}
++
+ struct ImageOperands {
+     void Add(spv::ImageOperandsMask new_mask, Id value) {
+         if (!Sirit::ValidId(value)) {
+@@ -277,14 +313,24 @@ Id EmitImageQueryDimensions(EmitContext& ctx, IR::Inst* inst, u32 handle, Id lod
+             return ctx.OpCompositeConstruct(ctx.U32[4], width, slices, zero, mips());
+         }
+         case AmdGpu::ImageType::Color2D:
+-        case AmdGpu::ImageType::Color2DMsaa:
+-            return ctx.OpCompositeConstruct(ctx.U32[4], query(ctx.U32[2]), zero, mips());
++        case AmdGpu::ImageType::Color2DMsaa: {
++            Id size = query(ctx.U32[2]);
++            if (const Id half = HalfImage(ctx, handle); Sirit::ValidId(half)) {
++                size = ShiftXY(ctx, size, 2, half, true);
++            }
++            return ctx.OpCompositeConstruct(ctx.U32[4], size, zero, mips());
++        }
+         case AmdGpu::ImageType::Color2DMsaaArray: // PS4Recomp (FIX 38): no mips to query
+             return ctx.OpCompositeConstruct(ctx.U32[4], query(ctx.U32[3]), zero);
+         case AmdGpu::ImageType::Color2DArray:
+         case AmdGpu::ImageType::Cube:
+-        case AmdGpu::ImageType::Color3D:
+-            return ctx.OpCompositeConstruct(ctx.U32[4], query(ctx.U32[3]), mips());
++        case AmdGpu::ImageType::Color3D: {
++            Id size = query(ctx.U32[3]);
++            if (const Id half = HalfImage(ctx, handle); Sirit::ValidId(half)) {
++                size = ShiftXY(ctx, size, 3, half, true);
++            }
++            return ctx.OpCompositeConstruct(ctx.U32[4], size, mips());
++        }
+         default:
+             UNREACHABLE_MSG("SPIR-V Instruction");
+         }
+@@ -321,7 +367,7 @@ Id EmitImageRead(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords, Id lod
+     return ctx.EmitConditionalValue(cond, ctx.F32[4], ctx.ConstF32(0.f, 0.f, 0.f, 0.f), [&] {
+         const auto& texture = ctx.images[handle & 0xFFFF];
+         const Id color_type = texture.data_types->Get(4);
+-        const Id fixed_coords = FixImageCoords<false>(ctx, coords, texture.view_type);
++        const Id fixed_coords = HalfTexel(ctx, handle, FixImageCoords<false>(ctx, coords, texture.view_type));
+         ImageOperands operands;
+         Id texel;
+         if (!texture.is_storage) {
+@@ -372,7 +418,8 @@ void EmitImageWrite(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords, Id
+     const auto& texture = ctx.images[handle & 0xFFFF];
+     Id image_ptr = texture.id;
+     const Id color_type = texture.data_types->Get(4);
+-    const Id fixed_coords = FixImageCoords<false>(ctx, coords, texture.view_type);
++    const Id fixed_coords =
++        HalfTexel(ctx, handle, FixImageCoords<false>(ctx, coords, texture.view_type));
+     ImageOperands operands;
+     operands.Add(spv::ImageOperandsMask::Sample, ms);
+     if (ctx.profile.supports_image_load_store_lod) {
+@@ -386,7 +433,26 @@ void EmitImageWrite(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords, Id
+     }
+     const Id image = ctx.OpLoad(texture.image_type, image_ptr);
+     const Id texel = texture.is_integer ? ctx.OpBitcast(color_type, color) : color;
+-    ctx.EmitUnlessProbe([&] { ctx.OpImageWrite(image, fixed_coords, texel, operands.mask, operands.operands); });
++    const Id half = ctx.hw_stage == HwStage::Compute ? HalfImage(ctx, handle) : Id{};
++    ctx.EmitUnlessProbe([&] {
++        if (!Sirit::ValidId(half)) {
++            ctx.OpImageWrite(image, fixed_coords, texel, operands.mask, operands.operands);
++            return;
++        }
++        // Four threads of a dispatch store to one texel of the half size: the one at even x and y does.
++        const Id xy = ctx.OpBitwiseOr(ctx.U32[1], ctx.OpCompositeExtract(ctx.U32[1], coords, 0U),
++                                      ctx.OpCompositeExtract(ctx.U32[1], coords, 1U));
++        const Id store = ctx.OpIEqual(ctx.U1[1], ctx.OpBitwiseAnd(ctx.U32[1], xy, half),
++                                      ctx.u32_zero_value);
++        const Id store_label = ctx.OpLabel();
++        const Id merge_label = ctx.OpLabel();
++        ctx.OpSelectionMerge(merge_label, spv::SelectionControlMask::MaskNone);
++        ctx.OpBranchConditional(store, store_label, merge_label);
++        ctx.AddLabel(store_label);
++        ctx.OpImageWrite(image, fixed_coords, texel, operands.mask, operands.operands);
++        ctx.OpBranch(merge_label);
++        ctx.AddLabel(merge_label);
++    });
+ }
+ 
+ static Id SelectCubeResult(EmitContext& ctx, Id x, Id y, Id z, Id x_res, Id y_res, Id z_res) {
+diff --git a/3rdparty/gcn-recompiler/src/shader_recompiler/backend/spirv/spirv_emit_context.cpp b/3rdparty/gcn-recompiler/src/shader_recompiler/backend/spirv/spirv_emit_context.cpp
+index 9fc95ff..b9c4e56 100644
+--- a/3rdparty/gcn-recompiler/src/shader_recompiler/backend/spirv/spirv_emit_context.cpp
++++ b/3rdparty/gcn-recompiler/src/shader_recompiler/backend/spirv/spirv_emit_context.cpp
+@@ -890,14 +890,23 @@ void EmitContext::DefineOutputs() {
+     }
+ }
+ 
++Id EmitContext::HalfBit(u32 bit) {
++    const Id ptr{OpAccessChain(TypePointer(spv::StorageClass::PushConstant, U32[1]), push_data_block,
++                               ConstU32(PushData::HalfImagesIndex + bit / 32U))};
++    return OpBitwiseAnd(U32[1], OpShiftRightLogical(U32[1], OpLoad(U32[1], ptr), ConstU32(bit % 32U)),
++                        ConstU32(1U));
++}
++
+ void EmitContext::DefinePushDataBlock() {
+     // Create push constants block for instance steps rates
+     // PS4Recomp: + u32 buf_sizes[NUM_BUFFERS] at offset 56 (buffer bounds checks).
+     const Id buf_sizes_type{TypeArray(U32[1], ConstU32(static_cast<u32>(NUM_BUFFERS)))};
+     Decorate(buf_sizes_type, spv::Decoration::ArrayStride, 4U);
+     const Id struct_type{Name(
+-        TypeStruct(F32[1], F32[1], F32[1], F32[1], U32[4], U32[4], U32[2], buf_sizes_type, F32[1],
+-                   U32[1]),
++        profile.half_targets ? TypeStruct(F32[1], F32[1], F32[1], F32[1], U32[4], U32[4], U32[2],
++                                          buf_sizes_type, F32[1], U32[1], U32[1], U32[1])
++                             : TypeStruct(F32[1], F32[1], F32[1], F32[1], U32[4], U32[4], U32[2],
++                                          buf_sizes_type, F32[1], U32[1]),
+         "AuxData")};
+     Decorate(struct_type, spv::Decoration::Block);
+     MemberName(struct_type, PushData::XOffsetIndex, "xoffset");
+@@ -922,6 +931,11 @@ void EmitContext::DefinePushDataBlock() {
+     MemberName(struct_type, PushData::ObjectIdIndex, "object_id");
+     MemberDecorate(struct_type, PushData::ObjectIdIndex, spv::Decoration::Offset,
+                    60U + 4U * static_cast<u32>(NUM_BUFFERS));
++    for (u32 i = 0; profile.half_targets && i < 2; ++i) {
++        MemberName(struct_type, PushData::HalfImagesIndex + i, i ? "half_images1" : "half_images0");
++        MemberDecorate(struct_type, PushData::HalfImagesIndex + i, spv::Decoration::Offset,
++                       64U + 4U * (static_cast<u32>(NUM_BUFFERS) + i));
++    }
+     push_data_block = DefineVar(struct_type, spv::StorageClass::PushConstant);
+     Name(push_data_block, "push_data");
+     interfaces.push_back(push_data_block);
+diff --git a/3rdparty/gcn-recompiler/src/shader_recompiler/backend/spirv/spirv_emit_context.h b/3rdparty/gcn-recompiler/src/shader_recompiler/backend/spirv/spirv_emit_context.h
+index 6290ccf..2bb9e39 100644
+--- a/3rdparty/gcn-recompiler/src/shader_recompiler/backend/spirv/spirv_emit_context.h
++++ b/3rdparty/gcn-recompiler/src/shader_recompiler/backend/spirv/spirv_emit_context.h
+@@ -239,6 +239,9 @@ public:
+         OpBranch(merge_label);
+         AddLabel(merge_label);
+     }
++    // PS4Recomp (Profile::half_targets): bit `bit` of gcn_push_data.half_images, as 0 or 1
++    Id HalfBit(u32 bit);
++
+     template <typename F>
+     Id EmitValueUnlessProbe(Id type, Id zero, F&& emit) {
+         if (!info.uses_guest_memory) {
+diff --git a/3rdparty/gcn-recompiler/src/shader_recompiler/profile.h b/3rdparty/gcn-recompiler/src/shader_recompiler/profile.h
+index a53eabe..fa150e0 100644
+--- a/3rdparty/gcn-recompiler/src/shader_recompiler/profile.h
++++ b/3rdparty/gcn-recompiler/src/shader_recompiler/profile.h
+@@ -66,6 +66,8 @@ struct Profile {
+     bool lower_lane_pointers{};
+     // PS4Recomp: entries of a T# table bound where nothing bounds its index (LowerDynamicImageTable; 0: none)
+     u8 open_table_entries{};
++    // PS4Recomp: images and attachments may have half the size the shader expects (PushData::HalfImagesIndex)
++    bool half_targets{};
+     bool wave64_force_fallback{}; // PS4Recomp: testing only (GCN_COMPILE_WAVE64_FALLBACK)
+ 
+     template <typename Stage>
+diff --git a/3rdparty/gcn-recompiler/src/shader_recompiler/resource.h b/3rdparty/gcn-recompiler/src/shader_recompiler/resource.h
+index 8224780..46f0a65 100644
+--- a/3rdparty/gcn-recompiler/src/shader_recompiler/resource.h
++++ b/3rdparty/gcn-recompiler/src/shader_recompiler/resource.h
+@@ -344,6 +344,9 @@ struct PushData {
+     static constexpr u32 PointSizeIndex = 8;
+     // PS4Recomp: member 9 = u32 object_id, for a PS that writes the Neo ID buffer.
+     static constexpr u32 ObjectIdIndex = 9;
++    // PS4Recomp: members 10 and 11 = u32 half_images[2], declared with Profile::half_targets only.
++    static constexpr u32 HalfImagesIndex = 10;
++    static constexpr u32 HalfTargetBit = 63;
+ 
+     float xoffset;
+     float yoffset;
 diff --git a/cmd/host-symbols/main.go b/cmd/host-symbols/main.go
 new file mode 100644
 index 0000000..170f852
@@ -145,7 +418,7 @@ index 0000000..e3a3246
 +func main() {}
 diff --git a/ios/build-runtime.sh b/ios/build-runtime.sh
 new file mode 100755
-index 0000000..0abc97c
+index 0000000..91c8de6
 --- /dev/null
 +++ b/ios/build-runtime.sh
 @@ -0,0 +1,28 @@
@@ -169,7 +442,7 @@ index 0000000..0abc97c
 +one() {
 +  local f="$1" o; o="$OUT/$(echo "$f" | tr / _).o"; shift
 +  local extra=(); case "$f" in *.m) extra=(-fobjc-arc);; *.mm) extra=(-fobjc-arc -std=c++17);; *.cpp) extra=(-std=c++17);; esac
-+  if [ -f "$o" ] && [ "$o" -nt "$f" ] && ! grep -q . < <(tr -d '\\' < "$o.d" 2>/dev/null | tr ' ' '\n' | grep -E '^(pkg|ios|/.*ios-compat)' | while read -r h; do [ "$h" -nt "$o" ] && echo x; done); then echo "ok   $f"; return; fi
++  if [ -f "$o" ] && [ "$o" -nt "$f" ] && ! grep -q . < <(tr -d '\\' < "$o.d" 2>/dev/null | tr ' ' '\n' | grep -E '^(pkg|ios|3rdparty|/.*ios-compat)' | while read -r h; do [ "$h" -nt "$o" ] && echo x; done); then echo "ok   $f"; return; fi
 +  if "$CC" "$@" "${extra[@]+"${extra[@]}"}" -MD -MF "$o.d" -c "$f" -o "$o" 2> "$o.log"; then echo "ok   $f"; else rm -f "$o"; echo "FAIL $f"; fi
 +}
 +export -f one; export OUT CC
@@ -1111,6 +1384,129 @@ index 0000000..bb3b066
 +++ b/ios/replaced.txt
 @@ -0,0 +1 @@
 +#none
+diff --git a/ios/tests/half_targets.mm b/ios/tests/half_targets.mm
+new file mode 100644
+index 0000000..edcb4b3
+--- /dev/null
++++ b/ios/tests/half_targets.mm
+@@ -0,0 +1,117 @@
++// 540p (PS4_GNM_HALF_TARGETS): made-up targets of the size of the screen, drawn, read, stored to, cut
++// and made full size again. Every pixel holds the position a shader saw, so both modes have exact answers.
++#include "ps4_gnm_draw.mm"
++using namespace ps4draw;
++static int g_bad = 0;
++static uint8_t* mem; static uint64_t g_at = 1 << 20;
++static uint64_t Take(uint64_t n, uint64_t a = 256) { g_at = (g_at + a - 1) & ~(a - 1); uint64_t p = g_at; g_at += n; return p; }
++static constexpr uint32_t Smrd(uint32_t op, uint32_t dst, uint32_t base, uint32_t off) { return 0xC0000000u | op << 22 | dst << 15 | (base / 2) << 9 | 1 << 8 | off; }
++static constexpr uint32_t V2(uint32_t op, uint32_t dst, uint32_t src0, uint32_t src1) { return op << 25 | dst << 17 | src1 << 9 | src0; }
++static constexpr uint32_t V1(uint32_t op, uint32_t dst, uint32_t src0) { return 0x7E000000u | dst << 17 | op << 9 | src0; }
++static constexpr uint32_t v(uint32_t n) { return 256 + n; }
++static uint32_t Fl(float f) { uint32_t u; memcpy(&u, &f, 4); return u; }
++static uint64_t Shade(std::vector<uint32_t> c, uint32_t type) {
++  const uint32_t n = (uint32_t)c.size() * 4; const uint64_t a = Take(n + 256);
++  memcpy(mem + a, c.data(), n);
++  uint8_t info[28] = {'O','r','b','S','h','d','r',7}; uint32_t w = 1 | type << 2 | n << 8; memcpy(info + 8, &w, 4); uint64_t h = a; memcpy(info + 16, &h, 8);
++  memcpy(mem + a + n, info, sizeof info); return a;
++}
++static void Vb(uint32_t* o, uint64_t a, uint32_t stride, uint32_t n) { o[0] = (uint32_t)a; o[1] = (uint32_t)(a >> 32) | stride << 16; o[2] = n; o[3] = 4 | 5 << 3 | 6 << 6 | 7 << 9 | 7 << 12 | 14 << 15; }
++static void Tx(uint32_t* o, uint64_t a, uint32_t w, uint32_t h, uint32_t dfmt) { memset(o, 0, 32); o[0] = (uint32_t)(a >> 8); o[1] = (uint32_t)(a >> 40) | dfmt << 20 | 7u << 26; o[2] = (w - 1) | (h - 1) << 14; o[3] = 4 | 5 << 3 | 6 << 6 | 7 << 9 | 8 << 20 | 9u << 28; o[4] = (w - 1) << 13; }
++static uint32_t W = 1920, H = 1080, TH = 1080;
++static bool on;
++struct Pic { uint32_t w, h, c; std::vector<float> p; const float* at(uint32_t x, uint32_t y) const { return &p[(size_t)(y * w + x) * c]; } };
++static Pic Read(id<MTLTexture> t) { Pic r{}; if (!t) { printf("FAIL no target\n"); g_bad++; return r; }
++  Pic o{}; __strong id<MTLTexture> tx = t;
++  static id<MTLCommandQueue> q = [S.dev newCommandQueue]; Flush(true);
++  const bool d = tx.pixelFormat != MTLPixelFormatRGBA32Float; o.w = (uint32_t)tx.width; o.h = (uint32_t)tx.height; o.c = d ? 1 : 4;
++  const uint32_t row = o.w * o.c * 4; id<MTLBuffer> b = [S.dev newBufferWithLength:row * o.h options:MTLResourceStorageModeShared];
++  id<MTLCommandBuffer> c = [q commandBuffer]; id<MTLBlitCommandEncoder> e = [c blitCommandEncoder];
++  [e copyFromTexture:tx sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0) sourceSize:MTLSizeMake(o.w, o.h, 1) toBuffer:b destinationOffset:0 destinationBytesPerRow:row destinationBytesPerImage:row * o.h options:d && HasStencil(tx.pixelFormat) ? MTLBlitOptionDepthFromDepthStencil : MTLBlitOptionNone];
++  [e endEncoding]; [c commit]; [c waitUntilCompleted]; if (c.error) printf("FAIL blit %s\n", c.error.localizedDescription.UTF8String);
++  o.p.assign((float*)b.contents, (float*)b.contents + (size_t)o.w * o.h * o.c); return o; }
++// f(x, y, px): what the pixel should be, x and y its middle at the full size, i and j the full-size pixel of its corner
++template <class F> static void Check(const char* name, const Pic& p, uint32_t w, uint32_t h, F f) {
++  const uint32_t s = w == W && p.w * 2 == W ? 2 : 1; uint64_t bad = 0, n = 0;
++  if (p.w * s != w || p.h * s != h) { printf("FAIL %-34s size %ux%u\n", name, p.w, p.h); g_bad++; return; }
++  for (uint32_t y = 0; y < p.h; ++y) for (uint32_t x = 0; x < p.w; ++x) { ++n; float want[4] = {}; f(x * s + s * 0.5f, y * s + s * 0.5f, x * s, y * s, want); const float* g = p.at(x, y); bool ok = true; for (uint32_t k = 0; k < p.c; ++k) ok &= fabsf(g[k] - want[k]) < 0.01f; if (!ok && bad++ < 3) { printf("  %s at %u,%u: ", name, x, y); for (uint32_t k = 0; k < p.c; ++k) printf("%g (%g) ", g[k], want[k]); puts(""); } }
++  printf("%s %-34s %ux%u, %llu wrong\n", bad ? "FAIL" : "ok  ", name, p.w, p.h, bad); g_bad += bad != 0;
++}
++int main() { @autoreleasepool { setvbuf(stdout, 0, _IONBF, 0);
++  if (getenv("TH")) TH = atoi(getenv("TH"));
++  const size_t size = 2ull << 30; mem = (uint8_t*)mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
++  static GuestContext ctx{}; ctx.mem_base = mem; ctx.mem_size = size;
++  if (!Init(&ctx)) { puts("FAIL init"); return 1; }
++  on = ps4gnm::HalfTargetsOn(); printf("540p %s, targets %u rows\n", on ? "on" : "off", TH);
++  // position and one value (z) from a buffer
++  const uint64_t vs = Shade({Smrd(2, 4, 0, 0), 0xBF8C0000u, 0xE00C2000u, 0x80u << 24 | 1 << 16 | 4 << 8, 0xBF8C0000u, 0xF80008CFu, 0x07060504u, 0xF800020Fu, 0x07060504u, 0xBF810000u}, 1);
++  // color = (x, y, 0.25, 1) of the position; v0, v1 = barycentrics, v2, v3 = position
++  const uint64_t ps_pos = Shade({V1(1, 4, v(2)), V1(1, 5, v(3)), V1(1, 6, 255), Fl(0.25f), V1(1, 7, 242), 0xF800180Fu, 0x07060504u, 0xBF810000u}, 0);
++  // color = (load(int(pos)).xy, sample(pos / size).xy) of texture 0
++  const uint64_t ps_read = Shade({Smrd(3, 8, 0, 0), Smrd(2, 16, 0, 8), 0xBF8C0000u, V1(7, 8, v(2)), V1(7, 9, v(3)), V1(1, 10, 128), 0xF0000F00u, 2u << 16 | 12 << 8 | 8,
++    V2(8, 16, 255, 2), Fl(1.0f / W), V2(8, 17, 255, 3), Fl(1.0f / H), 0xF09C0F00u, 4u << 21 | 2 << 16 | 20 << 8 | 16, 0xBF8C0000u, 0xF800180Fu, 21u << 24 | 20 << 16 | 13 << 8 | 12, 0xBF810000u}, 0);
++  // store at the thread's x, y = (load.x, x, width, height) of texture 0 into texture 1
++  const uint64_t cs = Shade({Smrd(3, 8, 0, 0), Smrd(3, 16, 0, 8), 0xBF8C0000u, V1(1, 4, 2), V2(26, 4, 131, 4), V2(37, 4, v(0), 4), V1(1, 5, 3), V2(26, 5, 131, 5), V2(37, 5, v(1), 5), V1(1, 6, 128),
++    0xF0000F00u, 2u << 16 | 8 << 8 | 4, 0xF0380F00u, 2u << 16 | 12 << 8 | 6, 0xBF8C0000u, V1(6, 9, v(4)), V1(6, 10, v(12)), V1(6, 11, v(13)), 0xF0202F00u, 4u << 16 | 8 << 8 | 4, 0xBF810000u}, 4);
++  std::vector<uint32_t> regs(0x10000); 
++  auto R = [&](uint32_t r, uint32_t x) { regs[r] = x; }; auto F = [&](uint32_t r, float x) { memcpy(&regs[r], &x, 4); };
++  auto target = [&](int i, uint64_t a, uint32_t w, uint32_t h) { const uint32_t b = 0xA318 + i * 15; R(b, (uint32_t)(a >> 8)); R(b + 1, w / 8 - 1); R(b + 2, w * ((h + 7) & ~7u) / 64 - 1); R(b + 3, 0); R(b + 4, a ? 14 << 2 | 7 << 8 : 0); R(b + 5, 8); };
++  auto view = [&](float x, float y, float w, float h) { F(0xA10F, w / 2); F(0xA110, x + w / 2); F(0xA111, -h / 2); F(0xA112, y + h / 2); F(0xA113, 1); F(0xA114, 0); };
++  auto cut = [&](uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1) { for (uint32_t r : {0xA00C, 0xA081, 0xA090, 0xA094}) R(r, x0 | y0 << 16 | (r == 0xA00C ? 0 : 1u << 31)); for (uint32_t r : {0xA00D, 0xA082, 0xA091, 0xA095}) R(r, x1 | y1 << 16); };
++  auto reset = [&] { SetRegDefaults(regs.data()); R(0xC242, 4); R(reg::CB_COLOR_CONTROL, 0x00CC0010); R(reg::CB_TARGET_MASK, 15); R(reg::CB_SHADER_MASK, 15); R(reg::SPI_SHADER_POS_FORMAT, 4); R(reg::SPI_SHADER_COL_FORMAT, 9);
++    R(0xA1B3, 2 | 1 << 8 | 1 << 9); R(0xA1B4, 2 | 1 << 8 | 1 << 9); R(0xA1B6, 1); R(reg::PA_CL_VTE_CNTL, 0x43F); F(0xA0B5, 1); view(0, 0, W, H); cut(0, 0, W, H);
++    R(0x2C4B, 2 << 1); R(0x2C0B, 2 << 1); R(0x2C4A, 7); R(0x2C0A, 7); };
++  auto draw = [&](uint64_t ps, float z, uint64_t tex, uint32_t dfmt = 14, float x0 = -1, float x1 = 3) {
++    const uint64_t vb = Take(64), t1 = Take(32), t2 = Take(64); float q[12] = {x0, -1, z, 1, x1, -1, z, 1, x0, 3, z, 1}; memcpy(mem + vb, q, 48);
++    Vb((uint32_t*)(mem + t1), vb, 16, 3); memset(mem + t2, 0, 64); if (tex) Tx((uint32_t*)(mem + t2), tex, W, H, dfmt);
++    R(0x2C48, (uint32_t)(vs >> 8)); R(0x2C08, (uint32_t)(ps >> 8)); R(0x2C4C, (uint32_t)t1); R(0x2C4D, 0); R(0x2C0C, (uint32_t)t2); R(0x2C0D, 0);
++    DrawArgs a; a.count = 3; Draw(&ctx, regs.data(), a); WaitKernelCompiles(); };
++  auto find = [&](uint64_t a) { id<MTLTexture> t; encq::Run([&] { t = S.tex->FindColorTarget(a); }); return t; };
++  const uint64_t bytes = (uint64_t)W * 1088 * 16;
++  const uint64_t A = Take(bytes, 65536), B = Take(bytes, 65536), C = Take(bytes, 65536), D = Take(bytes, 65536), E = Take(bytes, 65536), G = Take(bytes, 65536), I = Take(bytes, 65536), Sm = Take(bytes, 65536), Z = Take(bytes, 65536), Z2 = Take(bytes, 65536);
++  auto inside = [&](float y) { return y < H; };
++  reset(); target(0, A, W, TH); draw(ps_pos, 0.5f, 0);
++  Check("drawn position", Read(find(A)), W, TH, [&](float x, float y, uint32_t, uint32_t, float* w) { if (inside(y)) { w[0] = x; w[1] = y; w[2] = 0.25f; w[3] = 1; } });
++  reset(); target(0, B, W, TH); draw(ps_read, 0.5f, A);
++  Check("read and sampled by a pixel shader", Read(find(B)), W, TH, [&](float x, float y, uint32_t, uint32_t, float* w) { if (inside(y)) { w[0] = w[2] = x; w[1] = w[3] = y; } });
++  { reset(); const uint64_t t = Take(64); Tx((uint32_t*)(mem + t), A, W, H, 14); Tx((uint32_t*)(mem + t) + 8, C, W, H, 14);
++    R(0x2E07, 8); R(0x2E08, 8); R(0x2E09, 1); R(0x2E12, 7); R(0x2E13, 2 << 1 | 1 << 7 | 1 << 8 | 1 << 11); R(0x2E0C, (uint32_t)(cs >> 8)); R(0x2E40, (uint32_t)t); R(0x2E41, 0);
++    Dispatch(&ctx, regs.data(), W / 8, H / 8, 1, 0, "gfx", kQueueGfx); ComputeBarrier(kQueueGfx); WaitKernelCompiles(); }
++  Check("stored by a compute shader", Read(find(C)), W, H, [&](float x, float, uint32_t i, uint32_t, float* w) { w[0] = x; w[1] = i; w[2] = W; w[3] = H; });
++  reset(); target(0, D, W, TH); draw(ps_read, 0.5f, C);
++  Check("the stored image read again", Read(find(D)), W, TH, [&](float x, float y, uint32_t i, uint32_t, float* w) { if (inside(y)) { w[0] = w[2] = x; w[1] = w[3] = i; } });
++  // depth: the left half near, then everything further away
++  auto depth = [&](uint64_t z, uint32_t ctl) { R(0xA010, 3 | 8 << 20); R(0xA012, (uint32_t)(z >> 8)); R(0xA014, (uint32_t)(z >> 8)); R(0xA016, (W / 8 - 1) | (TH / 8 - 1) << 11); R(0xA017, W * TH / 64 - 1); R(0xA200, ctl); };
++  reset(); target(0, E, W, TH); depth(Z, 7 << 4 | 6); draw(ps_pos, 1.0f, 0);
++  depth(Z, 1 << 4 | 6); draw(ps_pos, 0.25f, 0, 14, -1, 1); // x + y < 0 of the clip space
++  target(0, G, W, TH); draw(ps_pos, 0.5f, 0);
++  const Pic zp = [&] { id<MTLTexture> t; encq::Run([&] { t = S.tex->FindDepthTarget(Z, 1); }); return Read(t); }();
++  auto near = [&](float x, float y) { return x / W < 0.5f * 0 + ((y / H) * 2 - 1 + 3) / 4 * 2 * 0 + 0 ? true : false; }; (void)near;
++  // the triangle (-1,-1) (1,-1) (-1,3): its edge runs from (1,-1) to (-1,3)
++  auto left = [&](float x, float y) { const float cx = x / W * 2 - 1, cy = 1 - y / H * 2; return (cy + 1) / 4 < (1 - cx) / 2; };
++  { uint64_t bad = 0, edge = 0; const uint32_t s = zp.w * 2 == W ? 2 : 1; const Pic g = Read(find(G)); for (uint32_t y = 0; y < H / s; ++y) for (uint32_t x = 0; x < zp.w; ++x) { const float X = (x + .5f) * s, Y = (y + .5f) * s; if (left(X - s, Y - s) != left(X + s, Y + s) || left(X + s, Y - s) != left(X - s, Y + s)) { ++edge; continue; } const bool l = left(X, Y); bad += fabsf(*zp.at(x, y) - (l ? .25f : .5f)) > 1e-4 || fabsf(g.at(x, y)[0] - (l ? 0 : X)) > 0.01f; }
++    printf("%s %-34s %ux%u, %llu wrong, %llu at the edge\n", bad || (on != (s == 2)) ? "FAIL" : "ok  ", "depth test", zp.w, zp.h, bad, edge); g_bad += bad || (on != (s == 2)); }
++  reset(); target(0, I, W, TH); draw(ps_read, 0.5f, Z, 4);
++  { const Pic p = Read(find(I)); uint64_t bad = 0; const uint32_t s = p.w * 2 == W ? 2 : 1; for (uint32_t y = 0; y < H / s; ++y) for (uint32_t x = 0; x < p.w; ++x) bad += fabsf(p.at(x, y)[0] - *zp.at(x, y)) > 1e-4 || (TH == H && fabsf(p.at(x, y)[2] - *zp.at(x, y)) > 1e-4); printf("%s %-34s %ux%u, %llu wrong\n", bad ? "FAIL" : "ok  ", "depth read by a pixel shader", p.w, p.h, bad); g_bad += bad != 0; }
++  // a part of the picture, over what is there
++  reset(); target(0, D, W, TH); view(400, 200, 800, 400); cut(500, 210, 1000, 590); draw(ps_pos, 0.5f, 0);
++  Check("viewport and scissor of a part", Read(find(D)), W, TH, [&](float x, float y, uint32_t i, uint32_t, float* w) { if (x > 500 && x < 1000 && y > 210 && y < 590) { w[0] = x; w[1] = y; w[2] = .25f; w[3] = 1; } else if (inside(y)) { w[0] = w[2] = x; w[1] = w[3] = i; } });
++  // contents of the memory: a part drawn over a picture the processor wrote
++  { float* p = (float*)(mem + Sm); for (uint32_t y = 0; y < TH; ++y) for (uint32_t x = 0; x < W; ++x, p += 4) { p[0] = x; p[1] = y; p[2] = 3; p[3] = 4; } }
++  reset(); target(0, Sm, W, TH); cut(0, 0, 100, 100); draw(ps_pos, 0.5f, 0);
++  Check("over a picture of the processor", Read(find(Sm)), W, TH, [&](float x, float y, uint32_t i, uint32_t j, float* w) { if (x < 100 && y < 100) { w[0] = x; w[1] = y; w[2] = .25f; w[3] = 1; } else { w[0] = i; w[1] = j; w[2] = 3; w[3] = 4; } });
++  // on the display
++  { MTLTextureDescriptor* td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA32Float width:W height:H mipmapped:NO]; td.usage = 5; td.storageMode = MTLStorageModePrivate; id<MTLTexture> o = [S.dev newTextureWithDescriptor:td];
++    id<MTLTexture> src = find(A);
++    if (on && TH == H) { encq::Run([&] { EndEncoders(); EnsureCmd(); MTLRenderPipelineDescriptor* pd = [MTLRenderPipelineDescriptor new]; pd.vertexFunction = [S.util_lib newFunctionWithName:@"present_vs"]; pd.fragmentFunction = [S.util_lib newFunctionWithName:@"present_half_fs"]; pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA32Float;
++        GnmPassDesc p; p.color[0] = {o, nil, 0, GnmLoad::DontCare, GnmStore::Store}; FullscreenPass(*S.be, p, [S.dev newRenderPipelineStateWithDescriptor:pd error:nil], nil, src); S.pending = true; if (HalfPresentPso(false) == S.present_pso || HalfPresentPso(true) == S.present_linear_pso) { puts("FAIL display pipelines"); g_bad++; } });
++      const Pic p = Read(o); uint64_t bad = 0; for (uint32_t y = 1; y + 1 < H; ++y) for (uint32_t x = 1; x + 1 < W; ++x) bad += fabsf(p.at(x, y)[0] - (x + .5f)) > 0.3f || fabsf(p.at(x, y)[1] - (y + .5f)) > 0.3f; printf("%s %-34s %ux%u, %llu wrong\n", bad ? "FAIL" : "ok  ", "enlarged for the display", p.w, p.h, bad); g_bad += bad != 0; } }
++  // drawn together with a target of another size: both full size, the picture stays
++  reset(); target(0, B, W, TH); target(1, G + 16 * 1024 * 1024, 1280, 720); R(reg::CB_TARGET_MASK, 0xFF); R(reg::CB_SHADER_MASK, 0xFF); R(reg::SPI_SHADER_COL_FORMAT, 0x99); cut(0, 0, 64, 64);
++  const uint64_t ps_two = Shade({V1(1, 4, v(2)), V1(1, 5, v(3)), V1(1, 6, 255), Fl(0.25f), V1(1, 7, 242), 0xF800100Fu, 0x07060504u, 0xF800181Fu, 0x07060504u, 0xBF810000u}, 0);
++  draw(ps_two, 0.5f, 0);
++  Check("made full size by another target", Read(find(B)), W, TH, [&](float x, float y, uint32_t i, uint32_t j, float* w) { if (x < 64 && y < 64) { w[0] = x; w[1] = y; w[2] = .25f; w[3] = 1; } else if (inside(y)) { w[0] = w[2] = on ? (i & ~1u) + 1 : x; w[1] = w[3] = on ? (j & ~1u) + 1 : y; } });
++  if (on) { id<MTLTexture> t; encq::Run([&] { KeepFull(Z, "test"); t = S.tex->FindDepthTarget(Z, 1); }); const Pic p = Read(t); uint64_t bad = 0; for (uint32_t y = 0; y < H; ++y) for (uint32_t x = 0; x < p.w; ++x) bad += *p.at(x, y) != *zp.at(x / 2, y / 2); printf("%s %-34s %ux%u, %llu wrong\n", bad || p.w != W ? "FAIL" : "ok  ", "depth made full size", p.w, p.h, bad); g_bad += bad || p.w != W; }
++  encq::Run([&] { const auto h = S.tex->GetHalfStats(); printf("%u half size, %u kept full; skipped draws %llu\n", h.half, h.full, (unsigned long long)SkippedCount()); if (SkippedCount()) g_bad++; });
++  printf("%s\n", g_bad ? "RESULT BAD" : "RESULT GOOD"); fflush(stdout); _exit(g_bad != 0);
++} }
 diff --git a/ios/tests/http.c b/ios/tests/http.c
 new file mode 100644
 index 0000000..1bf1e96
@@ -9925,7 +10321,7 @@ index 2b450fd..1854390 100644
 +
 +#endif
 diff --git a/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_draw.mm b/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_draw.mm
-index 387d076..02938d8 100644
+index 387d076..144bba8 100644
 --- a/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_draw.mm
 +++ b/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_draw.mm
 @@ -65,6 +65,7 @@
@@ -9977,7 +10373,15 @@ index 387d076..02938d8 100644
      bool wake;
      {
          std::unique_lock<std::mutex> lk(mu);
-@@ -1238,7 +1250,7 @@ void PrintCompileStats() {
+@@ -591,6 +603,7 @@ struct PassKey {
+     uint32_t sample_order = 0; // ps4gnm::SampleOrderOfQuad
+     bool layered = false; // the draw picks the layer of each primitive (render target index)
+     bool has_hazard = false;
++    mutable int8_t half = -1; // PassIsHalf, once known (all targets of a pass agree)
+     bool operator==(const PassKey& o) const {
+         for (int i = 0; i < 8; ++i)
+             if (color[i] != o.color[i] || color_slice[i] != o.color_slice[i]) return false;
+@@ -1238,7 +1251,7 @@ void PrintCompileStats() {
  bool g_trace_reads = false;
  bool ReadGuest(void* c, uint64_t addr, void* dst, uint64_t size) {
      GuestContext* ctx = (GuestContext*)c;
@@ -9986,7 +10390,7 @@ index 387d076..02938d8 100644
          return false;
      memcpy(dst, ctx->mem_base + addr, size);
      if (g_trace_reads) fprintf(stderr, "[gnm-trace]      read 0x%llx +%llu\n", (unsigned long long)addr, (unsigned long long)size);
-@@ -1577,6 +1589,7 @@ void StartGpuMemSampler(uint64_t mem_size) {
+@@ -1577,6 +1590,7 @@ void StartGpuMemSampler(uint64_t mem_size) {
          pthread_setname_np("gnm-mem");
          ps4_gpumem_log_state log{};
          ps4_gpumem_budget_state budget{};
@@ -9994,7 +10398,7 @@ index 387d076..02938d8 100644
          uint64_t peak_charged = 0, peak_wired = 0, peak_tex = 0;
          const uint64_t t_start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
          for (;;) {
-@@ -1593,7 +1606,13 @@ void StartGpuMemSampler(uint64_t mem_size) {
+@@ -1593,7 +1607,13 @@ void StartGpuMemSampler(uint64_t mem_size) {
              char line[512];
              const int change = ps4_gpumem_budget_update(&budget, &g_mem.policy, charged);
              g_mem.charged.store(charged, std::memory_order_relaxed);
@@ -10009,7 +10413,7 @@ index 387d076..02938d8 100644
              if (change) {
                  ps4_gpumem_format(line, sizeof(line), &s, g_mem.wired_base, &g_mem.policy);
                  if (change > 0 && budget.times_over == 1)
-@@ -1611,13 +1630,14 @@ void StartGpuMemSampler(uint64_t mem_size) {
+@@ -1611,13 +1631,14 @@ void StartGpuMemSampler(uint64_t mem_size) {
                  ps4_gpumem_format(line, sizeof(line), &s, g_mem.wired_base, &g_mem.policy);
                  fprintf(stderr, "[gnm-mem] %s; peak charged %llu MiB, peak wired %llu MiB; released %llu windows "
                                  "(%llu MiB), purges %llu, large %llu, refused %llu too large / %llu with holes / %llu "
@@ -10026,7 +10430,7 @@ index 387d076..02938d8 100644
                  if (tc) {
                      fprintf(stderr, "[gnm-mem] texture cache at %llu s: sampled %llu (%llu MiB, peak %llu MiB, budget %llu MiB), "
                                      "GPU-owned %llu (%llu MiB); evicted %llu (%llu MiB), superseded GPU-owned %llu (%llu MiB), "
-@@ -2126,7 +2146,7 @@ bool GuestBuffer(uint64_t addr, uint64_t size, GuestAccess access, __strong id<M
+@@ -2126,7 +2147,7 @@ bool GuestBuffer(uint64_t addr, uint64_t size, GuestAccess access, __strong id<M
                   bool allow_copy = true) {
      GuestContext* ctx = S.ctx;
      if (g_remap_pending.load(std::memory_order_acquire)) DropRemappedWindows();
@@ -10035,7 +10439,26 @@ index 387d076..02938d8 100644
      uint64_t base64, end64, nwin64;
      if (!ps4_gnm_guest_window_range(addr, size, ctx->mem_size, &base64, &end64, &nwin64)) return false;
  
-@@ -2847,6 +2867,63 @@ void FlushComputeImpl() {
+@@ -2291,6 +2312,9 @@ void FlushBufferStores() {
+ bool EncodeGpuUploadAt(uint64_t address, const SurfaceDesc& sd, const TextureCache::GpuUpload& up,
+                        bool upload_target);
+ 
++// EncodeGpuUploadAt into a half-size target (540p): through a texture of the full size
++bool EncodeHalfUpload(uint64_t address, const TextureCache::GpuUpload& up);
++
+ // Before a GPU use of the color surface at `address` (texture `tex`, or nil: any surface there):
+ // a surface marked guest newer gets guest memory copied into its texture on the GPU, behind the
+ // writing work and before the use is encoded. Must run while no encoder of the use is open.
+@@ -2311,7 +2335,7 @@ void RefreshGuestNewer(uint64_t address, id<MTLTexture> tex, bool write_site) {
+     TextureCache::GpuUpload up;
+     // tex nil: every marked surface at the address (several surfaces can share it)
+     while (S.tex->TakeGuestNewer(address, tex, &up)) {
+-        const bool ok = EncodeGpuUploadAt(address, up.surf, up, false);
++        const bool ok = IsHalfTarget(up.tex) ? EncodeHalfUpload(address, up) : EncodeGpuUploadAt(address, up.surf, up, false);
+         S.tex->FinishGuestNewer(address, up.tex, ok, write_site);
+         if (!ok) {
+             RLog("guest-newer", "GPU target 0x%llx (%ux%u) written by buffer stores: the copy from guest memory could "
+@@ -2847,6 +2871,63 @@ void FlushComputeImpl() {
      g_hold.cv.notify_one();
  }
  
@@ -10099,7 +10522,7 @@ index 387d076..02938d8 100644
  // Draws and dispatches encoded (S.n_draws + S.n_dispatches) when the main command buffer was last
  // committed (encoder thread).
  uint64_t g_works_at_commit = 0;
-@@ -2907,6 +2984,7 @@ void Commit() {
+@@ -2907,6 +2988,7 @@ void Commit() {
          S.gpu_written.clear();
      }
      S.pending_writes.Commit(seq);
@@ -10107,7 +10530,7 @@ index 387d076..02938d8 100644
      S.table_writes[kTgtMain].Commit(seq);
      PruneTableWrites();
      done->tex_cache = S.tex;
-@@ -3169,6 +3247,29 @@ void WaitAll() {
+@@ -3169,6 +3251,29 @@ void WaitAll() {
      S.wait_ms += (CFAbsoluteTimeGetCurrent() - t0) * 1000.0;
  }
  
@@ -10137,7 +10560,7 @@ index 387d076..02938d8 100644
  // =====================================================================================
  // Shaders
  // =====================================================================================
-@@ -3252,7 +3353,9 @@ MTLCompileOptions* CompileOptions() {
+@@ -3252,7 +3357,9 @@ MTLCompileOptions* CompileOptions() {
      opt.fastMathEnabled = NO;
  #pragma clang diagnostic pop
      opt.preserveInvariance = YES;
@@ -10147,7 +10570,7 @@ index 387d076..02938d8 100644
      return opt;
  }
  
-@@ -3505,7 +3608,11 @@ std::string FinalMslStr(const char* raw_msl, bool invariant_pos) {
+@@ -3505,7 +3612,11 @@ std::string FinalMslStr(const char* raw_msl, bool invariant_pos) {
          return e ? (uint32_t)strtoul(e, nullptr, 0) : ps4gnm::kShaderLoopBudget;
      }();
      bool log = false;
@@ -10159,7 +10582,7 @@ index 387d076..02938d8 100644
      return ps4gnm::AddLoopBudget(msl_str, budget, log, Fnv(msl_str.data(), msl_str.size()));
  }
  
-@@ -5776,19 +5883,22 @@ bool ResolveFlatHazards(const FlatStage* st, uint32_t n, uint64_t snap, bool* re
+@@ -5776,19 +5887,22 @@ bool ResolveFlatHazards(const FlatStage* st, uint32_t n, uint64_t snap, bool* re
      const Shader* hit_s = nullptr;
      GpuWrite hit{};
      uint64_t hit_read[2] = {}, pending_seq = 0;
@@ -10186,7 +10609,7 @@ index 387d076..02938d8 100644
      // Only a write that has not completed yet needs the GPU drained: one that completed after the
      // CP's snapshot is already in guest memory, so reading the data again (below) is enough.
      // Draining on a completed write stalled the encoder once per draw of a batch that reads the
-@@ -5802,18 +5912,38 @@ bool ResolveFlatHazards(const FlatStage* st, uint32_t n, uint64_t snap, bool* re
+@@ -5802,18 +5916,38 @@ bool ResolveFlatHazards(const FlatStage* st, uint32_t n, uint64_t snap, bool* re
                "(0x%llx+0x%llx): %s, shader data read again",
           (unsigned long long)hit_s->code_addr, (unsigned long long)hit_read[0], (unsigned long long)hit_read[1],
           (unsigned long long)hit.addr, (unsigned long long)hit.size,
@@ -10232,12 +10655,51 @@ index 387d076..02938d8 100644
      for (uint32_t k = 0; k < n; ++k) {
          const Shader* s = st[k].s;
          if (!s) continue;
-@@ -6162,6 +6292,13 @@ bool BindStage(const Shader* s, const uint32_t ud[16], const std::vector<uint32_
+@@ -5890,6 +6024,8 @@ id<MTLBuffer> GmDrawSlot() {
+     return slot.buf;
+ }
+ 
++bool PassIsHalf(const PassKey& k);
++
+ bool BindStage(const Shader* s, const uint32_t ud[16], const std::vector<uint32_t>& flat, Binder& b,
+                const BindCtx& bc, const gcn_push_data& push, std::string* why) {
+     (void)ud;
+@@ -6074,6 +6210,21 @@ bool BindStage(const Shader* s, const uint32_t ud[16], const std::vector<uint32_
+             if (slot < kMaxTextureSlots) b.Texture(t, slot);
+             else b.ArgTexture(t, slot - kMaxTextureSlots, argtab);
+         }
++    // 540p: the images bound at half the size the shader expects, and whether the pass is
++    const bool half_on = ps4gnm::HalfTargetsOn();
++    const auto half_image = [&](uint32_t i, id<MTLTexture> t) {
++        if (half_on && i < GCN_HALF_IMAGES && IsHalfTarget(t)) pd.half_images[i / 32] |= 1u << (i % 32);
++    };
++    if (half_on && b.stage != Stage::Compute && PassIsHalf(S.pass)) {
++        pd.half_images[1] |= 1u << 31;
++        pd.point_size /= 2;
++    }
++    for (uint32_t i = 0; half_on && b.textures_in && i < s->imgs.size(); ++i) {
++        const gcn_image_binding& ib = s->imgs[i];
++        const uint32_t at = ib.msl_arg_index != UINT32_MAX ? kMaxTextureSlots + ib.msl_arg_index : ib.msl_texture;
++        for (auto& [slot, t] : *b.textures_in)
++            if (slot == at) half_image(i, t);
++    }
+     for (uint32_t i = 0; !b.textures_in && i < s->imgs.size(); ++i) {
+         const gcn_image_binding& ib = s->imgs[i];
+         const uint32_t nb = std::max(1u, ib.num_bindings);
+@@ -6149,6 +6300,7 @@ bool BindStage(const Shader* s, const uint32_t ud[16], const std::vector<uint32_
+                     tex ? "ok" : "nil");
+         if (ib.table != UINT32_MAX) NoteTableEntry(s, flat, i, tex != nil, table_counts ? &*table_counts : nullptr);
+         const MTLTextureType want = ShaderTextureType(ib);
++        half_image(i, tex);
+         for (uint32_t k = 0; k < nb; ++k) {
+             id<MTLTexture> v = nil;
+             if (tex) {
+@@ -6162,6 +6314,13 @@ bool BindStage(const Shader* s, const uint32_t ud[16], const std::vector<uint32_
                  } else if (ib.is_storage) {
                      nlevels = 1;
                  }
 +                // The texture may leave out the largest levels; a view of only those gets the largest it has.
-+                if (const uint32_t out = ib.is_storage || ib.is_depth ? 0 : DroppedMips(img);
++                if (const uint32_t out = ib.is_storage || ib.is_depth || (half_on && IsHalfTarget(tex)) ? 0 : DroppedMips(img);
 +                    out && tex.width == img.width >> out) {
 +                    const uint32_t end = level + std::max(1u, nlevels);
 +                    level = level > out ? level - out : 0;
@@ -10246,7 +10708,40 @@ index 387d076..02938d8 100644
                  v = AdaptTexture(tex, want, img, level, nlevels);
              }
              if (ib.msl_arg_index != UINT32_MAX) b.ArgTexture(v, ib.msl_arg_index, argtab);
-@@ -7129,7 +7266,7 @@ bool EncodeGpuUploadAt(uint64_t address, const SurfaceDesc& sd, const TextureCac
+@@ -6356,6 +6515,8 @@ void SyncDepthSibling(const DepthTarget& db, id<MTLTexture> t) {
+     LogWork("depth sample-count copy");
+ }
+ 
++bool SameHalfSize(uint64_t addr, __strong id<MTLTexture>& dt, id<MTLTexture> src);
++
+ // A compute shader wrote a depth surface's memory through a 32-bit float storage image (e.g. the
+ // PS4 Pro resolve of the 2x checkerboard depth into a 1x depth buffer): move the values into the
+ // depth target used for rendering.
+@@ -6390,6 +6551,7 @@ void SyncStorageToStencil(uint64_t z_addr, id<MTLTexture> src) {
+         dd.backFaceStencil = sd;
+         dss = [S.dev newDepthStencilStateWithDescriptor:dd];
+     }
++    if (!SameHalfSize(z_addr, dt, src)) return;
+     EndEncoders();
+     EnsureCmd();
+     GnmPassDesc pd;
+@@ -6427,6 +6589,7 @@ void SyncR32fToDepth(uint64_t addr, id<MTLTexture> src) {
+         dd.depthWriteEnabled = YES;
+         S.depth_copy_dss = [S.dev newDepthStencilStateWithDescriptor:dd];
+     }
++    if (!SameHalfSize(addr, dt, src)) return;
+     EndEncoders();
+     EnsureCmd();
+     GnmPassDesc pd;
+@@ -6527,6 +6690,7 @@ id<MTLTexture> DepthCompanion(id<MTLTexture> dt, bool encode) {
+         }
+         c.tex = [S.dev newTextureWithDescriptor:td];
+         if (!c.tex) return nil;
++        if (IsHalfTarget(dt)) ps4gnm::MarkHalfTarget(c.tex);
+         OwnTextureMade(c.tex);
+     }
+     id<MTLTexture> src = dt;
+@@ -7129,7 +7293,7 @@ bool EncodeGpuUploadAt(uint64_t address, const SurfaceDesc& sd, const TextureCac
          EnsureCmd();
      }
      S.be->BeginCopies();
@@ -10255,7 +10750,7 @@ index 387d076..02938d8 100644
          const MipLayout& ml = up.layout.mips[m];
          const uint32_t w = std::max(1u, up.width >> m), h = is1d ? 1u : std::max(1u, up.height >> m);
          const uint64_t row = (uint64_t)ml.pitch * bpe, image = row * ml.height;
-@@ -7139,7 +7276,7 @@ bool EncodeGpuUploadAt(uint64_t address, const SurfaceDesc& sd, const TextureCac
+@@ -7139,7 +7303,7 @@ bool EncodeGpuUploadAt(uint64_t address, const SurfaceDesc& sd, const TextureCac
          const uint32_t slices = is3d ? 1u : std::min<uint32_t>(std::min(up.layers, ml.slices), (uint32_t)tex_slices);
          for (uint32_t sl = 0; sl < slices; ++sl) {
              const uint64_t off = src_base + ml.offset + (uint64_t)sl * image;
@@ -10264,7 +10759,252 @@ index 387d076..02938d8 100644
                                        MTLOriginMake(0, 0, 0));
          }
      }
-@@ -12006,8 +12143,10 @@ bool Draw(GuestContext* ctx, const uint32_t* regs, const DrawArgs& args) {
+@@ -7535,6 +7699,185 @@ static bool IsDepthFormat(MTLPixelFormat f) {
+ 
+ id<MTLRenderPipelineState> DepthCopyPso(MTLPixelFormat fmt, NSUInteger samples, bool from_ms, uint32_t sample_order);
+ 
++// ---- half-size targets (540p, ps4gnm::HalfTargetsOn)
++
++bool PassIsHalf(const PassKey& k) {
++    if (!ps4gnm::HalfTargetsOn()) return false;
++    if (k.half >= 0) return k.half;
++    id<MTLTexture> t = k.depth;
++    for (int i = 7; i >= 0; --i)
++        if (k.color[i]) t = k.color[i];
++    if (!t) return false;
++    k.half = IsHalfTarget(t);
++    return k.half;
++}
++
++// Viewport and scissor of the full size for attachments of half the size (w x h texels).
++void HalveView(MTLViewport* vp, MTLScissorRect* sc, uint32_t w, uint32_t h) {
++    vp->originX /= 2;
++    vp->originY /= 2;
++    vp->width /= 2;
++    vp->height /= 2;
++    const NSUInteger x1 = std::min<NSUInteger>(w, (sc->x + sc->width + 1) / 2);
++    const NSUInteger y1 = std::min<NSUInteger>(h, (sc->y + sc->height + 1) / 2);
++    sc->x /= 2;
++    sc->y /= 2;
++    sc->width = x1 > sc->x ? x1 - sc->x : 0;
++    sc->height = y1 > sc->y ? y1 - sc->y : 0;
++}
++
++// A pass over src into dst with a fragment function of the utility library (full_*, half_*).
++void HalfPass(id<MTLTexture> src, id<MTLTexture> dst, const char* fn, bool stencil) {
++    static std::map<std::pair<std::string, uint32_t>, id<MTLRenderPipelineState>>& psos =
++        *new std::map<std::pair<std::string, uint32_t>, id<MTLRenderPipelineState>>;
++    static __strong id<MTLDepthStencilState>& stencil_dss = *new __strong id<MTLDepthStencilState>(nil);
++    const bool depth = IsDepthFormat(dst.pixelFormat);
++    __strong id<MTLRenderPipelineState>& pso = psos[{fn, (uint32_t)dst.pixelFormat}];
++    if (!pso && S.util_lib) {
++        MTLRenderPipelineDescriptor* pd = [MTLRenderPipelineDescriptor new];
++        pd.vertexFunction = [S.util_lib newFunctionWithName:@"present_vs"];
++        pd.fragmentFunction = [S.util_lib newFunctionWithName:@(fn)];
++        if (depth) pd.depthAttachmentPixelFormat = dst.pixelFormat;
++        else pd.colorAttachments[0].pixelFormat = dst.pixelFormat;
++        if (HasStencil(dst.pixelFormat)) pd.stencilAttachmentPixelFormat = dst.pixelFormat;
++        NSError* err = nil;
++        pso = [S.dev newRenderPipelineStateWithDescriptor:pd error:&err];
++        if (!pso) RLog(fn, "540p: %s to format %lu failed: %s", fn, (unsigned long)dst.pixelFormat, err.localizedDescription.UTF8String);
++    }
++    if (!pso) return;
++    if (!S.depth_copy_dss) {
++        MTLDepthStencilDescriptor* dd = [MTLDepthStencilDescriptor new];
++        dd.depthCompareFunction = MTLCompareFunctionAlways;
++        dd.depthWriteEnabled = YES;
++        S.depth_copy_dss = [S.dev newDepthStencilStateWithDescriptor:dd];
++    }
++    if (stencil && !stencil_dss) {
++        MTLStencilDescriptor* sd = [MTLStencilDescriptor new];
++        sd.depthStencilPassOperation = MTLStencilOperationReplace;
++        MTLDepthStencilDescriptor* dd = [MTLDepthStencilDescriptor new];
++        dd.frontFaceStencil = sd;
++        dd.backFaceStencil = sd;
++        stencil_dss = [S.dev newDepthStencilStateWithDescriptor:dd];
++    }
++    GnmPassDesc pd;
++    if (depth) {
++        pd.depth = {dst, nil, 0, stencil ? GnmLoad::Load : GnmLoad::DontCare, GnmStore::Store};
++        if (HasStencil(dst.pixelFormat)) pd.stencil = {dst, nil, 0, GnmLoad::DontCare, GnmStore::Store};
++    } else {
++        pd.color[0] = {dst, nil, 0, GnmLoad::DontCare, GnmStore::Store};
++    }
++    pd.width = (uint32_t)dst.width;
++    pd.height = (uint32_t)dst.height;
++    FullscreenPass(*S.be, pd, pso, stencil ? stencil_dss : depth ? S.depth_copy_dss : nil, src);
++    S.pending = true;
++}
++
++const char* HalfPassName(MTLPixelFormat f, bool to_full) {
++    if (IsUintFormat(f)) return to_full ? "full_u" : "half_u";
++    if (IsSintFormat(f)) return to_full ? "full_i" : "half_i";
++    return to_full ? "full_f" : "half_f";
++}
++
++// TextureCache::GpuCopyHook::to_full. Called with the cache's lock held.
++void HalfToFull(void*, id<MTLTexture> src, id<MTLTexture> dst) {
++    RequireMainTarget("540p copy");
++    EndEncoders();
++    EnsureCmd();
++    if (IsDepthFormat(src.pixelFormat)) {
++        HalfPass(src, dst, "full_d", false);
++        if (HasStencil(src.pixelFormat))
++            HalfPass([src newTextureViewWithPixelFormat:MTLPixelFormatX32_Stencil8], dst, "full_s", true);
++    } else {
++        HalfPass(src, dst, HalfPassName(src.pixelFormat, true), false);
++    }
++    LogWork("540p: target made full size");
++}
++
++bool EncodeHalfUpload(uint64_t address, const TextureCache::GpuUpload& up) {
++    static std::map<uint32_t, id<MTLTexture>>& full = *new std::map<uint32_t, id<MTLTexture>>; // by format
++    __strong id<MTLTexture>& t = full[(uint32_t)up.tex.pixelFormat];
++    if (!t || t.width != up.width || t.height != up.height) {
++        MTLTextureDescriptor* td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:up.tex.pixelFormat width:up.width
++                                                                                     height:up.height mipmapped:NO];
++        td.usage = MTLTextureUsageShaderRead;
++        td.storageMode = MTLStorageModePrivate;
++        if (t) OwnTextureDropped(t);
++        t = [S.dev newTextureWithDescriptor:td];
++        if (!t) return false;
++        OwnTextureMade(t);
++    }
++    TextureCache::GpuUpload to = up;
++    to.tex = t;
++    if (!EncodeGpuUploadAt(address, up.surf, to, false)) return false;
++    EndEncoders();
++    EnsureCmd();
++    HalfPass(t, up.tex, HalfPassName(up.tex.pixelFormat, false), false);
++    LogWork("540p: target from guest memory");
++    return true;
++}
++
++void KeepFull(uint64_t address, const char* why) {
++    if (S.be->Target() == GnmCmdTarget::Main) S.tex->KeepFull(address, why);
++}
++
++// Before a copy between two textures of the memory at addr: both half size or both full size. false: src
++// is no longer the surface's texture (the next copy finds both at the full size).
++bool SameHalfSize(uint64_t addr, __strong id<MTLTexture>& dt, id<MTLTexture> src) {
++    if (!ps4gnm::HalfTargetsOn() || IsHalfTarget(dt) == IsHalfTarget(src)) return true;
++    const bool src_half = IsHalfTarget(src);
++    KeepFull(addr, "copied to or from a full-size surface");
++    dt = S.tex->FindDepthTarget(addr, 1);
++    return !src_half && dt && !IsHalfTarget(dt);
++}
++
++// Before the images of a stage are looked up and before the targets of its draw: images whose shader
++// or use cannot follow a half-size target get it at the full size.
++void PrepareHalfImages(const Shader* s, const std::vector<uint32_t>& flat) {
++    if (!ps4gnm::HalfTargetsOn() || !s) return;
++    ImageDesc scratch;
++    for (uint32_t i = 0; i < s->imgs.size(); ++i) {
++        const ImageDesc* img = StageImage(s, flat, i, &scratch);
++        if (!img || !img->valid) continue;
++        LinearStore ls;
++        const uint32_t view = s->imgs[i].view_type;
++        const char* why = nullptr;
++        if (i >= GCN_HALF_IMAGES) why = "image past the 63rd of a shader";
++        else if (view != (uint32_t)ps4gnm::ImageType::Color2D && view != (uint32_t)ps4gnm::ImageType::Color2DArray)
++            why = "read as another image type";
++        else if (!s->imgs[i].is_storage && !s->imgs[i].is_depth && img->width == 1920 && img->NumViewLevels() > 1) why = "sampled with mip levels";
++        else if (s->imgs[i].is_storage && LinearStoreLayout(*img, &ls)) why = "written to memory the processor reads";
++        if (why && S.tex->HasHalfTarget(img->address)) KeepFull(img->address, why);
++    }
++}
++
++// The targets of a draw have one size: half-size ones drawn with others are made full size.
++void PrepareHalfTargets(const RenderState& rs, uint32_t mrt_mask, bool want_depth, uint32_t aa_samples) {
++    if (!ps4gnm::HalfTargetsOn()) return;
++    const ColorTarget* color[8];
++    ps4gnm::HalfSize size[8];
++    uint32_t n = 0;
++    bool other = aa_samples > 1;
++    const auto note = [&](ps4gnm::HalfSize h) {
++        other |= h != ps4gnm::HalfSize::Half;
++        return h;
++    };
++    for (int i = 0; i < 8; ++i) {
++        const ColorTarget& c = rs.color[i];
++        if (!c.enabled || !(mrt_mask & (1u << i)) || !c.mtl_format) continue;
++        size[n] = note(S.tex->HalfSizeOf(c));
++        color[n++] = &c;
++    }
++    const bool depth = want_depth && rs.depth.bound && rs.depth.mtl_format;
++    const ps4gnm::HalfSize ds = depth ? note(S.tex->HalfSizeOf(rs.depth)) : ps4gnm::HalfSize::Other;
++    if (!other) return;
++    const char* why = aa_samples > 1 ? "drawn with samples" : "drawn with a target of another size";
++    const auto keep = [&](uint64_t address, ps4gnm::HalfSize h) {
++        if (h == ps4gnm::HalfSize::Half || (h == ps4gnm::HalfSize::Full && S.tex->HasHalfTarget(address))) KeepFull(address, why);
++    };
++    for (uint32_t i = 0; i < n; ++i) keep(color[i]->address, size[i]);
++    if (depth) keep(rs.depth.z_read_address ? rs.depth.z_read_address : rs.depth.stencil_read_address, ds);
++}
++
+ // Multisampled stand-in of a single-sample color or depth target.
+ id<MTLTexture> EqaaTwin(id<MTLTexture> t, uint32_t samples) {
+     auto it = S.eqaa_twin.find((__bridge void*)t);
+@@ -9828,6 +10171,13 @@ void ResolvePass(const RenderState& rs) {
+     id<MTLTexture> s = S.tex->GetColorTarget(src, true, false); // read by the resolve
+     id<MTLTexture> d = S.tex->GetColorTarget(dst);
+     if (!s || !d) return;
++    if (IsHalfTarget(s) != IsHalfTarget(d)) {
++        KeepFull(src.address, "resolved to a full-size target");
++        KeepFull(dst.address, "resolved from a full-size target");
++        s = S.tex->GetColorTarget(src, true, false);
++        d = S.tex->GetColorTarget(dst);
++        if (!s || !d || IsHalfTarget(s) != IsHalfTarget(d)) return;
++    }
+     RefreshGuestNewer(src.address, s, false);
+     RefreshGuestNewer(dst.address, d, true);
+     EndEncoders();
+@@ -10335,7 +10685,7 @@ bool Init(GuestContext* ctx) {
+                                                                                   QOS_CLASS_USER_INTERACTIVE, 0))];
+         S.tex = new TextureCache(S.dev, S.be->SideQueue(), proc->mem_base, proc->mem_size);
+         S.tex->SetHooks(TextureCache::TextureHooks{nullptr, ResidentTexture, ReleasedTexture});
+-        S.tex->SetGpuCopyHook(TextureCache::GpuCopyHook{nullptr, AliasCopy, PreserveTexture, LayersToVolume, VolumeToLayers});
++        S.tex->SetGpuCopyHook(TextureCache::GpuCopyHook{nullptr, AliasCopy, PreserveTexture, LayersToVolume, VolumeToLayers, HalfToFull});
+         if (ps4_metal_screen_get_device()) { // not under the replay: it never presents
+             ps4_metal_screen_set_texture_hooks(ScreenTextureCreated, ScreenTextureReleased, nullptr);
+             // the performance overlay names the backend
+@@ -10381,6 +10731,10 @@ bool Init(GuestContext* ctx) {
+         if (const char* e = getenv("PS4_GNM_IMAGE_TABLE_CAP"); e && atoi(e) > 0)
+             S.profile.open_table_entries = (uint32_t)std::min(atoi(e), 64);
+ 
++        // PS4_GNM_HALF_TARGETS=1: targets of the size of the screen have half its width and height (540p)
++        S.profile.half_targets = ps4gnm::HalfTargetsOn();
++        if (S.profile.half_targets) fprintf(stderr, "[gnm-540p] the screen-size targets are drawn at half width and height\n");
++
+         StartShaderWarmup();
+         if (!S.msl_cache_dir.empty()) {
+             // PS4_GNM_PSO_ARCHIVE_MB: archive size budget; not a positive number -> 384
+@@ -10805,6 +11159,7 @@ namespace {
+ constexpr uint32_t kOcclSlots = 4096; // 8-byte slots per visibility buffer (32 KiB)
+ struct OcclBuf {
+     id<MTLBuffer> buf = nil;
++    uint32_t scale = 1;             // pixels a sample of its pass stands for (4: half-size targets)
+     uint32_t used = 0;              // slots handed out in its pass (encoder side, while the pass is open)
+     std::atomic<uint32_t> refs{0}; // its pass while open, and every interval slot in it not yet read
+ };
+@@ -10964,6 +11319,7 @@ void OcclBeforeDraw(uint32_t count_control) {
+         return;
+     }
+     const uint64_t serial = o.pass_serial;
++    if (o.mode_serial != serial) o.pass->scale = PassIsHalf(S.pass) ? 4 : 1;
+     if (o.mode_serial != serial) { // a new pass begins with visibility results disabled
+         o.mode_serial = serial;
+         o.mode_offset = -1;
+@@ -10998,7 +11354,7 @@ void OcclEventDone(OcclEvent* ev) {
+     static uint64_t total = 0; // the DB's running ZPASS count (backend 0); fence actions run in order
+     for (OcclEvent* e = ev; e; e = e->next) {
+         for (uint32_t i = 0; i < e->n; ++i) {
+-            total += ((const uint64_t*)e->slots[i].buf->buf.contents)[e->slots[i].slot];
++            total += ((const uint64_t*)e->slots[i].buf->buf.contents)[e->slots[i].slot] * e->slots[i].buf->scale;
+             OcclRelease(e->slots[i].buf);
+         }
+     }
+@@ -12006,8 +12362,10 @@ bool Draw(GuestContext* ctx, const uint32_t* regs, const DrawArgs& args) {
  // once that one completed, under a draw still reading them: DRIVECLUB's black wedges on Metal 3).
  // PS4_GNM_COMMIT_EACH=1 (debug): one command buffer per draw or dispatch, so a failing or hanging
  // command buffer (PS4_GNM_HANG_REPORT_MS, PS4_GNM_ENCODER_STATUS) names one shader.
@@ -10276,7 +11016,7 @@ index 387d076..02938d8 100644
      if (!MainCmdOpen()) return;
      const uint64_t works = S.n_draws + S.n_dispatches - g_works_at_commit;
      const auto gpu_idle = [] {
-@@ -12015,7 +12154,7 @@ void CommitAtJobStart() {
+@@ -12015,7 +12373,7 @@ void CommitAtJobStart() {
          return S.completed_seq >= S.committed_seq;
      };
      if (each || (S.be->OpenEncoder() != GnmEncoder::Render &&
@@ -10285,7 +11025,123 @@ index 387d076..02938d8 100644
          Commit();
  }
  
-@@ -15882,7 +16021,11 @@ void DispatchEncode(DispatchRec*& rp) {
+@@ -12409,6 +12767,8 @@ void EncodeTessDraw(DrawRec& r) {
+     uint32_t rt_w = 16384, rt_h = 16384, samples = 0;
+     bool any_rt = false;
+     const uint32_t mrt_mask = ps ? ps->info.mrt_mask : 0;
++    for (const FlatStage& st : table_stages) PrepareHalfImages(st.s, *st.flat);
++    PrepareHalfTargets(rs, mrt_mask, rs.ds.depth_test || rs.ds.stencil_test, AaSamples(regs));
+     for (int i = 0; i < 8; ++i) {
+         const ColorTarget& c = rs.color[i];
+         if (!c.enabled || !(mrt_mask & (1u << i))) continue;
+@@ -12572,7 +12932,8 @@ void EncodeTessDraw(DrawRec& r) {
+ 
+     MTLViewport vp;
+     MTLScissorRect sc;
+-    const uint32_t pw = any_rt ? rt_w : key.width, ph = any_rt ? rt_h : key.height;
++    const bool half = any_rt && PassIsHalf(key);
++    const uint32_t pw = any_rt ? rt_w << half : key.width, ph = any_rt ? rt_h << half : key.height;
+     if (rs.num_viewports > 0) {
+         const Viewport& v = rs.viewports[0];
+         vp = ToMTLViewport(v);
+@@ -12583,6 +12944,7 @@ void EncodeTessDraw(DrawRec& r) {
+         vp = MTLViewport{0, 0, (double)pw, (double)ph, 0, 1};
+         sc = ToMTLScissor(rs.scissor, pw, ph);
+     }
++    if (half) HalveView(&vp, &sc, rt_w, rt_h);
+     if (sc.width == 0 || sc.height == 0) {
+         NoteSkip(SkipReason::ScissorEmpty);
+         return;
+@@ -12876,6 +13238,8 @@ void EncodeGsDraw(DrawRec& r) {
+     uint32_t rt_w = 16384, rt_h = 16384, samples = 0;
+     bool any_rt = false;
+     const uint32_t mrt_mask = ps ? ps->info.mrt_mask : 0;
++    for (const FlatStage& st : table_stages) PrepareHalfImages(st.s, *st.flat);
++    PrepareHalfTargets(rs, mrt_mask, rs.ds.depth_test || rs.ds.stencil_test, AaSamples(regs));
+     for (int i = 0; i < 8; ++i) {
+         const ColorTarget& c = rs.color[i];
+         if (!c.enabled || !(mrt_mask & (1u << i))) continue;
+@@ -13067,7 +13431,8 @@ void EncodeGsDraw(DrawRec& r) {
+ 
+     MTLViewport vp;
+     MTLScissorRect sc;
+-    const uint32_t pw = any_rt ? rt_w : key.width, ph = any_rt ? rt_h : key.height;
++    const bool half = any_rt && PassIsHalf(key);
++    const uint32_t pw = any_rt ? rt_w << half : key.width, ph = any_rt ? rt_h << half : key.height;
+     if (rs.num_viewports > 0) {
+         const Viewport& v = rs.viewports[0];
+         vp = ToMTLViewport(v);
+@@ -13078,6 +13443,7 @@ void EncodeGsDraw(DrawRec& r) {
+         vp = MTLViewport{0, 0, (double)pw, (double)ph, 0, 1};
+         sc = ToMTLScissor(rs.scissor, pw, ph);
+     }
++    if (half) HalveView(&vp, &sc, rt_w, rt_h);
+     if (sc.width == 0 || sc.height == 0) {
+         NoteSkip(SkipReason::ScissorEmpty);
+         return;
+@@ -13610,7 +13976,7 @@ void ApplyPassLookahead(const DrawRec& cur, PassKey& key, __strong id<MTLTexture
+                                        OverlapsPendingWrite(ct.address, std::max<uint64_t>(ct.slice_bytes, 1));
+             id<MTLTexture> grown_from = nil;
+             id<MTLTexture> t = S.tex->GetColorTarget(ct, true, false, pending_write, &grown_from);
+-            if (!t || grown_from || t.sampleCount != 1) {
++            if (!t || grown_from || t.sampleCount != 1 || (ps4gnm::HalfTargetsOn() && IsHalfTarget(t) != PassIsHalf(key))) {
+                 g_pass_splits.la_stop_diff++;
+                 stop = true;
+                 break;
+@@ -13657,7 +14023,7 @@ void ApplyPassLookahead(const DrawRec& cur, PassKey& key, __strong id<MTLTexture
+             }
+             id<MTLTexture> grown_from = nil;
+             id<MTLTexture> dt = S.tex->GetDepthTarget(ndb, &grown_from, false);
+-            if (!dt || grown_from || dt.sampleCount != 1) {
++            if (!dt || grown_from || dt.sampleCount != 1 || (ps4gnm::HalfTargetsOn() && IsHalfTarget(dt) != PassIsHalf(key))) {
+                 g_pass_splits.la_stop_diff++;
+                 break;
+             }
+@@ -13806,6 +14172,8 @@ void DrawEncode(DrawRec& r) {
+         uint32_t rt_w = 16384, rt_h = 16384, samples = 0;
+         bool any_rt = false;
+         const uint32_t mrt_mask = ps ? ps->info.mrt_mask : 0;
++        for (const FlatStage& st : table_stages) PrepareHalfImages(st.s, *st.flat);
++        PrepareHalfTargets(rs, mrt_mask, rs.ds.depth_test || rs.ds.stencil_test, AaSamples(regs));
+         for (int i = 0; i < 8; ++i) {
+             const ColorTarget& c = rs.color[i];
+             if (!c.enabled || !(mrt_mask & (1u << i))) continue;
+@@ -14006,7 +14374,8 @@ void DrawEncode(DrawRec& r) {
+         // ---- viewport / scissor
+         MTLViewport vp;
+         MTLScissorRect sc;
+-        const uint32_t pw = any_rt ? rt_w : key.width, ph = any_rt ? rt_h : key.height;
++        const bool half = any_rt && PassIsHalf(key);
++        const uint32_t pw = any_rt ? rt_w << half : key.width, ph = any_rt ? rt_h << half : key.height;
+         if (rs.num_viewports > 0) {
+             const Viewport& v = rs.viewports[0];
+             if (v.flip_y) RLog("flip-y", "%s: positive viewport yscale (y flip) not supported; drawn mirrored", args.name);
+@@ -14027,6 +14396,7 @@ void DrawEncode(DrawRec& r) {
+             vp.originX -= sx / 16.0;
+             vp.originY -= sy / 16.0;
+         }
++        if (half) HalveView(&vp, &sc, rt_w, rt_h);
+         if (sc.width == 0 || sc.height == 0) {
+             RLog("scissor-empty", "%s: empty scissor (%u,%u %ux%u) on %ux%u target; skipped", args.name,
+                  rs.scissor.x, rs.scissor.y, rs.scissor.width, rs.scissor.height, pw, ph);
+@@ -15792,7 +16162,7 @@ void AsyncSnapWrite(const Shader* s, const std::vector<uint32_t>& flat) {
+             e->valid = false;
+             continue;
+         }
+-        if (!e->copy || e->copy.pixelFormat != src.pixelFormat || e->copy.width != src.width ||
++        if (!e->copy || e->copy.pixelFormat != src.pixelFormat || IsHalfTarget(e->copy) != IsHalfTarget(src) || e->copy.width != src.width ||
+             e->copy.height != src.height) {
+             MTLTextureDescriptor* td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:src.pixelFormat
+                                                                                          width:src.width
+@@ -15806,6 +16176,7 @@ void AsyncSnapWrite(const Shader* s, const std::vector<uint32_t>& flat) {
+                 e->valid = false;
+                 continue;
+             }
++            if (IsHalfTarget(src)) ps4gnm::MarkHalfTarget(e->copy);
+             OwnTextureMade(e->copy);
+         }
+         if (!open) {
+@@ -15882,7 +16253,11 @@ void DispatchEncode(DispatchRec*& rp) {
          ~AsyncBindScope() { g_bind_async = false; }
      } async_bind_scope(r.queue_kind == kQueueCompute);
      const TableReadEncoded table_read(r.table_snap);
@@ -10298,10 +11154,22 @@ index 387d076..02938d8 100644
      if (S.hung) return;
      cap::EncodeScope cap_scope;
      if (!BackendHas(kGnmCapCompute)) {
-@@ -16350,6 +16493,13 @@ template <class Describe> void PresentStats(Describe&& describe) {
+@@ -16119,6 +16494,7 @@ void DispatchEncode(DispatchRec*& rp) {
+         FlushPendingTess();
+         FlushDeferredHleCopies();
+         if (r.queue_kind != kQueueCompute) AsyncSnapWrite(cs, flat); // fix 42
++        PrepareHalfImages(cs, flat);
+         ResolveTextureHazards(cs, flat);
+         PrepareDepthCompanions(cs, flat);
+         const MTLSize tg = MTLSizeMake(wx, wy, wz);
+@@ -16350,6 +16726,17 @@ template <class Describe> void PresentStats(Describe&& describe) {
                  (unsigned long long)(pend_now - pend0));
          fw_s0 = fw_s, fw_t0 = fw_t, fw_w0 = fw_w, skip0 = skip_now, pend0 = pend_now;
          S.be->PrintEncoderTimes(300);
++        if (ps4gnm::HalfTargetsOn()) {
++            const TextureCache::HalfStats h = S.tex->GetHalfStats();
++            fprintf(stderr, "[gnm-540p] %u targets at half size, %u addresses kept full size\n", h.half, h.full);
++        }
 +        if (ps4gnm::ThreadWatch::Enabled()) {
 +            NSProcessInfo* pi = NSProcessInfo.processInfo;
 +            fprintf(stderr, "[gnm-draw] encoder per frame on core %s; heat level %ld of 3, Low Power Mode %s\n",
@@ -10312,6 +11180,47 @@ index 387d076..02938d8 100644
          fprintf(stderr, "[gnm-draw] indirect fallbacks: %s in 300 presents\n", TakeIndirectFallbacks().c_str());
          if (g_async_compute)
              fprintf(stderr, "[gnm-draw] async compute: %s in 300 presents\n", TakeAsyncComputeLine().c_str());
+@@ -16480,6 +16867,19 @@ bool Present(GuestContext* ctx, uint64_t addr, uint32_t width, uint32_t height,
+     return true;
+ }
+ 
++// Shows a half-size display buffer (540p) at the size of the display buffer.
++id<MTLRenderPipelineState> HalfPresentPso(bool linear) {
++    static id<MTLRenderPipelineState> __strong pso[2];
++    if (!pso[linear]) {
++        MTLRenderPipelineDescriptor* pd = [MTLRenderPipelineDescriptor new];
++        pd.vertexFunction = [S.util_lib newFunctionWithName:@"present_vs"];
++        pd.fragmentFunction = [S.util_lib newFunctionWithName:linear ? @"present_half_linear_fs" : @"present_half_fs"];
++        pd.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
++        pso[linear] = [S.dev newRenderPipelineStateWithDescriptor:pd error:nil];
++    }
++    return pso[linear] ? pso[linear] : linear ? S.present_linear_pso : S.present_pso;
++}
++
+ bool PresentImpl(GuestContext* ctx, uint64_t addr, uint32_t width, uint32_t height, uint32_t pitch,
+                  uint32_t tiling_mode, uint32_t pixel_format, std::function<void()> on_done) {
+     g_present_gen++;
+@@ -16498,7 +16898,8 @@ bool PresentImpl(GuestContext* ctx, uint64_t addr, uint32_t width, uint32_t heig
+         // shared the memory earlier (e.g. a 3200x1800 scene target before a 3840x2160 flip
+         // buffer that is written by compute shaders): the display buffer itself is not a GPU
+         // target then, so take the guest-memory path below.
+-        if (src && (src.width != width || src.height != height)) {
++        const uint32_t half = IsHalfTarget(src) ? 1 : 0;
++        if (src && (src.width << half != width || src.height << half != height)) {
+             RLog("present-size", "GPU target at display buffer 0x%llx is %lux%lu, the display buffer is %ux%u",
+                  (unsigned long long)addr, (unsigned long)src.width, (unsigned long)src.height, width, height);
+             src = nil;
+@@ -16572,7 +16973,9 @@ bool PresentImpl(GuestContext* ctx, uint64_t addr, uint32_t width, uint32_t heig
+             GnmPassDesc pd;
+             pd.color[0] = {dst, nil, 0, GnmLoad::DontCare, GnmStore::Store};
+             const bool linear = IsLinearVideoOut(pixel_format) && S.present_linear_pso;
+-            FullscreenPass(*S.be, pd, linear ? S.present_linear_pso : S.present_pso, nil, view);
++            id<MTLRenderPipelineState> pso = linear ? S.present_linear_pso : S.present_pso;
++            if (src && half) pso = HalfPresentPso(linear);
++            FullscreenPass(*S.be, pd, pso, nil, view);
+             LogWork("present");
+             HeldFlip* held = hold ? new HeldFlip{seq, std::move(on_done)} : nullptr;
+             ps4_metal_screen_present_op op{};
 diff --git a/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_membudget.c b/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_membudget.c
 index 3c95520..965cc91 100644
 --- a/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_membudget.c
@@ -10527,10 +11436,28 @@ index bcb7be3..b7f1d94 100644
      mutable std::vector<uint32_t> stamp_;                         // per entry: the query that saw it
      mutable uint32_t gen_ = 0;
 diff --git a/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_resources.h b/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_resources.h
-index 6520b00..2a1310f 100644
+index 6520b00..c45125c 100644
 --- a/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_resources.h
 +++ b/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_resources.h
-@@ -489,6 +489,9 @@ bool DecodeSampler(const uint32_t dwords[4], SamplerDesc* out);
+@@ -51,6 +51,17 @@ namespace ps4gnm {
+ // Keep encoded texels intact when copying a level between UNORM and sRGB views.
+ id<MTLTexture> MipCopySourceView(id<MTLTexture> src, MTLPixelFormat format, uint32_t array_slices = 0);
+ 
++// 540p (PS4_GNM_HALF_TARGETS=1): the color and depth targets of the size of the screen (1920x1080, or
++// 1088 rows) are made with half the width and height. The game does not notice: a surface keeps its
++// size (TextureCache::Entry), its texture is marked, and what depends on the texture's size follows:
++// viewport and scissor, the position a pixel shader reads, and the texels shaders address
++// (gcn_push_data.half_images). Targets that something needs at the full size are made full size again
++// (TextureCache::KeepFull), and so are those drawn together with them.
++bool HalfTargetsOn();
++bool IsHalfTarget(id<MTLTexture> t); // t or the texture it is a view of is marked
++void MarkHalfTarget(id<MTLTexture> t);
++enum class HalfSize { Other, Half, Full }; // another size, a half-size target, the size of one but full size
++
+ // Table 8.13 Data and Image Formats [Sea Islands Series Instruction Set Architecture]
+ // (CB_COLORn_INFO.FORMAT uses the same numbering for the color formats.)
+ enum class DataFormat : uint32_t {
+@@ -489,6 +500,9 @@ bool DecodeSampler(const uint32_t dwords[4], SamplerDesc* out);
  MTLTextureSwizzleChannels ToMTLSwizzle(CompMapping m);
  // compare: set compareFunction (only for samplers used with depth-compare instructions)
  MTLSamplerDescriptor* MakeSamplerDescriptor(const SamplerDesc& s, bool compare);
@@ -10540,7 +11467,7 @@ index 6520b00..2a1310f 100644
  // Whether the GPU applies MTLSamplerDescriptor.lodBias (probed with one draw). When it does not,
  // the shaders add the S# LOD bias instead (gcn_profile::needs_sampler_lod_bias).
  bool SamplerAppliesLodBias(id<MTLDevice> dev);
-@@ -798,6 +801,14 @@ bool ReadVideoOutBufferBGRA8(const uint8_t* mem_base, uint64_t mem_size, uint64_
+@@ -798,6 +812,14 @@ bool ReadVideoOutBufferBGRA8(const uint8_t* mem_base, uint64_t mem_size, uint64_
                               uint32_t videoout_format, uint8_t* out, uint32_t out_row_bytes);
  
  #ifdef __OBJC__
@@ -10555,7 +11482,7 @@ index 6520b00..2a1310f 100644
  class TextureCache {
  public:
      TextureCache(id<MTLDevice> device, id<MTLCommandQueue> queue, uint8_t* mem_base, uint64_t mem_size);
-@@ -820,6 +831,7 @@ public:
+@@ -820,6 +842,7 @@ public:
          SurfaceLayout layout;
          uint32_t width = 0, height = 0, depth = 1, levels = 1, layers = 1, tex_type = 0;
          uint32_t bytes_per_block = 0, block_width = 1, block_height = 1;
@@ -10563,7 +11490,38 @@ index 6520b00..2a1310f 100644
      };
      id<MTLTexture> GetTextureForGpuUpload(const ImageDesc& img, uint64_t write_epoch, uint64_t upload_epoch,
                                            GpuUpload* up);
-@@ -1157,6 +1169,7 @@ private:
+@@ -1053,8 +1076,18 @@ public:
+         // The other way round, for the first `layers` slices (GetColorTarget: a volume that was
+         // stored to is drawn to layer by layer).
+         void (*volume_to_layers)(void* ctx, id<MTLTexture> src, id<MTLTexture> dst, uint32_t layers) = nullptr;
++        // Copies a half-size target into its full-size texture (KeepFull), after the writes already encoded.
++        void (*to_full)(void* ctx, id<MTLTexture> src, id<MTLTexture> dst) = nullptr;
+     };
+     void SetGpuCopyHook(const GpuCopyHook& h) { copy_hook_ = h; }
++    // Half-size targets (HalfTargetsOn): what a surface gets, and the targets at an address made full
++    // size from now on (their contents are kept). Call between passes, on the main command buffer.
++    HalfSize HalfSizeOf(const ColorTarget& cb) const;
++    HalfSize HalfSizeOf(const DepthTarget& db) const;
++    void KeepFull(uint64_t address, const char* why);
++    bool HasHalfTarget(uint64_t address) const;
++    struct HalfStats { uint32_t half = 0, full = 0; }; // targets of that size now, addresses kept full
++    HalfStats GetHalfStats() const;
+     // Evicts sampled textures chosen by ps4_texcache_select: only entries whose last command
+     // buffer has completed (completed_seq), least recently used first. GPU-owned surfaces are
+     // never evicted here (see EvictSuperseded). An evicted texture still referenced by a command buffer lives until that
+@@ -1090,6 +1123,11 @@ private:
+     bool UploadLocked(Entry* e);
+     bool UploadLockedImpl(Entry* e);
+     bool UpgradeEntryUsageLocked(Entry* e, MTLTextureUsage needed);
++    HalfSize HalfSizeLocked(uint64_t address, uint32_t w, uint32_t h, uint32_t layers, uint32_t samples,
++                            uint32_t mtl_format) const;
++    void FullSizeLocked(Entry* e, const char* why);
++    void ReplaceTextureLocked(Entry* e, id<MTLTexture> t);
++    std::unordered_set<uint64_t> keep_full_; // addresses whose targets stay full size
+     bool ComputeGuestDigestLocked(Entry* e, uint64_t* out);
+     id<MTLTexture> GetTextureImpl(const ImageDesc& img, const uint64_t* gpu_epochs, GpuUpload* up,
+                                   uint64_t refresh_min_bytes = 0);
+@@ -1157,6 +1195,7 @@ private:
      // Sampled entries sorted by address, with the running maximum end of each prefix.
      std::vector<std::pair<Entry*, uint64_t>> sampled_ranges_;
      bool sampled_ranges_dirty_ = false;
@@ -10571,7 +11529,7 @@ index 6520b00..2a1310f 100644
      // Address ranges of GPU-owned entries sorted by start, with the running maximum of their
      // ends, for OverlapsGpuTexture. gpu_version_ changes whenever a GPU-owned entry is added,
      // removed or resized (TrackLocked); the index is rebuilt when it was built for another
-@@ -1173,6 +1186,16 @@ private:
+@@ -1173,6 +1212,16 @@ private:
      static constexpr uint32_t kHintShift = 26, kHintWords = 64;
      mutable std::atomic<uint64_t> gpu_hint_[kHintWords] = {};
      void HintAddLocked(uint64_t addr, uint64_t size) const;
@@ -10589,10 +11547,18 @@ index 6520b00..2a1310f 100644
      uint64_t gpu_version_ = 0;
      mutable uint64_t gpu_index_version_ = ~0ull;
 diff --git a/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_resources.mm b/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_resources.mm
-index fcc3869..3f7b623 100644
+index fcc3869..509faab 100644
 --- a/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_resources.mm
 +++ b/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_resources.mm
-@@ -1717,6 +1717,22 @@ void SelectMipLevel(ImageDesc* img) {
+@@ -15,6 +15,7 @@
+  */
+ 
+ #include <dispatch/dispatch.h>
++#include <objc/runtime.h>
+ #if defined(__APPLE__)
+ #include <mach/mach.h>
+ #include <mach/mach_vm.h>
+@@ -1717,6 +1718,22 @@ void SelectMipLevel(ImageDesc* img) {
      img->num_levels = 1;
  }
  
@@ -10615,7 +11581,7 @@ index fcc3869..3f7b623 100644
  SurfaceDesc ImageDesc::ToSurfaceDesc() const {
      return ToSurfaceDesc(sceKernelIsNeoMode() != 0);
  }
-@@ -1906,7 +1922,15 @@ MTLTextureSwizzleChannels ToMTLSwizzle(CompMapping m) {
+@@ -1906,7 +1923,15 @@ MTLTextureSwizzleChannels ToMTLSwizzle(CompMapping m) {
      return MTLTextureSwizzleChannelsMake(ToMTLSwz(m.r), ToMTLSwz(m.g), ToMTLSwz(m.b), ToMTLSwz(m.a));
  }
  
@@ -10631,7 +11597,7 @@ index fcc3869..3f7b623 100644
      MTLSamplerDescriptor* d = [MTLSamplerDescriptor new];
      d.minFilter = (MTLSamplerMinMagFilter)s.mtl_min_filter;
      d.magFilter = (MTLSamplerMinMagFilter)s.mtl_mag_filter;
-@@ -1914,7 +1938,7 @@ MTLSamplerDescriptor* MakeSamplerDescriptor(const SamplerDesc& s, bool compare)
+@@ -1914,7 +1939,7 @@ MTLSamplerDescriptor* MakeSamplerDescriptor(const SamplerDesc& s, bool compare)
      d.sAddressMode = (MTLSamplerAddressMode)s.mtl_address_s;
      d.tAddressMode = (MTLSamplerAddressMode)s.mtl_address_t;
      d.rAddressMode = (MTLSamplerAddressMode)s.mtl_address_r;
@@ -10640,7 +11606,7 @@ index fcc3869..3f7b623 100644
      d.borderColor = (MTLSamplerBorderColor)s.mtl_border_color;
      if (s.border_color_type == BorderColor::Custom && !compare) {
          if (d.sAddressMode == MTLSamplerAddressModeClampToBorderColor) d.sAddressMode = MTLSamplerAddressModeClampToEdge;
-@@ -1926,7 +1950,7 @@ MTLSamplerDescriptor* MakeSamplerDescriptor(const SamplerDesc& s, bool compare)
+@@ -1926,7 +1951,7 @@ MTLSamplerDescriptor* MakeSamplerDescriptor(const SamplerDesc& s, bool compare)
      if (compare) d.compareFunction = (MTLCompareFunction)s.mtl_compare;
      // The S# LOD bias (games bias detail textures down and blurred reflections up). Where the GPU
      // ignores it (SamplerAppliesLodBias) the renderer clears it and the shaders add it.
@@ -10649,7 +11615,7 @@ index fcc3869..3f7b623 100644
      d.supportArgumentBuffers = YES;
      return d;
  }
-@@ -1934,7 +1958,7 @@ MTLSamplerDescriptor* MakeSamplerDescriptor(const SamplerDesc& s, bool compare)
+@@ -1934,7 +1959,7 @@ MTLSamplerDescriptor* MakeSamplerDescriptor(const SamplerDesc& s, bool compare)
  bool SamplerAppliesLodBias(id<MTLDevice> dev) {
      // A sampler state with lodBias 1 reads the centre of a 2x2 level 0 target: level 1 if the GPU
      // adds the bias. Apple7 GPUs (M1) accept the property and ignore it; macOS before 26 has none.
@@ -10658,7 +11624,7 @@ index fcc3869..3f7b623 100644
      } else {
          return false;
      }
-@@ -3071,6 +3095,7 @@ struct TextureCache::Entry {
+@@ -3071,6 +3096,7 @@ struct TextureCache::Entry {
      // Kept separately from sampled aliases so sampling cannot replace the cached attachment view.
      id<MTLTexture> color_twin = nil;
      bool dirty = true;
@@ -10666,7 +11632,94 @@ index fcc3869..3f7b623 100644
      uint64_t cpu_digest = 0;       // sampled: digest of guest bytes at last CPU/GPU-refresh upload
      uint64_t cpu_check_epoch = 0;  // sampled: last cpu_submit_epoch_ verified against cpu_digest
      uint64_t readable_bytes = 0;   // sampled: contiguous VM_PROT_READ bytes from address
-@@ -3384,7 +3409,11 @@ void TextureCache::TrackLocked(const Entry* e, int sign) {
+@@ -3264,6 +3290,86 @@ void TextureCache::SupersededLocked(std::vector<Entry*>* v, std::vector<char>* s
+     }
+ }
+ 
++// ---- half-size targets (540p)
++static char kHalfTargetMark;
++static constexpr uint32_t kFullWidth = 1920, kHalfWidth = kFullWidth / 2;
++static bool HalfSizeFits(uint32_t w, uint32_t h) { return w == kFullWidth && h >= 1080 && h <= 1088 && !(h & 1); }
++
++bool HalfTargetsOn() {
++    static const bool on = [] {
++        const char* v = getenv("PS4_GNM_HALF_TARGETS");
++        return v && v[0] == '1';
++    }();
++    return on;
++}
++
++void MarkHalfTarget(id<MTLTexture> t) {
++    if (t) objc_setAssociatedObject(t, &kHalfTargetMark, @YES, OBJC_ASSOCIATION_RETAIN);
++}
++
++bool IsHalfTarget(id<MTLTexture> t) {
++    if (!t || !HalfTargetsOn()) return false;
++    if (t.width != kHalfWidth) return false; // (most textures: no look at the mark)
++    while (id<MTLTexture> parent = t.parentTexture) t = parent;
++    return objc_getAssociatedObject(t, &kHalfTargetMark) != nil;
++}
++
++HalfSize TextureCache::HalfSizeLocked(uint64_t address, uint32_t w, uint32_t h, uint32_t layers, uint32_t samples,
++                                      uint32_t mtl_format) const {
++    if (!HalfTargetsOn() || !HalfSizeFits(w, h)) return HalfSize::Other;
++    // 32-bit integers may be counters or lists shaders update with atomics
++    if (layers > 1 || samples > 1 || mtl_format == MTLPixelFormatR32Uint || mtl_format == MTLPixelFormatR32Sint ||
++        keep_full_.count(address))
++        return HalfSize::Full;
++    return HalfSize::Half;
++}
++
++HalfSize TextureCache::HalfSizeOf(const ColorTarget& cb) const {
++    if (!HalfTargetsOn()) return HalfSize::Other;
++    const uint32_t w = (cb.extent_width && cb.extent_width <= cb.pitch) ? cb.extent_width : cb.pitch;
++    const uint32_t h = (cb.extent_height && cb.extent_height <= cb.height + 64) ? cb.extent_height : cb.height;
++    if (!HalfSizeFits(w, h)) return HalfSize::Other;
++    TimedLock lk(mutex_);
++    return HalfSizeLocked(cb.address, w, h, cb.num_slices, cb.num_samples, cb.mtl_format);
++}
++
++HalfSize TextureCache::HalfSizeOf(const DepthTarget& db) const {
++    if (!HalfTargetsOn()) return HalfSize::Other;
++    const uint32_t w = (db.extent_width && db.extent_width <= db.pitch) ? db.extent_width : db.pitch;
++    const uint32_t h = (db.extent_height && db.extent_height <= db.height) ? db.extent_height : db.height;
++    if (!HalfSizeFits(w, h)) return HalfSize::Other;
++    TimedLock lk(mutex_);
++    return HalfSizeLocked(db.z_read_address ? db.z_read_address : db.stencil_read_address, w, h, db.num_slices,
++                          db.num_samples, db.mtl_format);
++}
++
++bool TextureCache::HasHalfTarget(uint64_t address) const {
++    if (!HalfTargetsOn() || !MayOwn(address)) return false;
++    TimedLock lk(mutex_);
++    auto range = entries_.equal_range(address);
++    for (auto it = range.first; it != range.second; ++it)
++        if (it->second->kind != Entry::Sampled && IsHalfTarget(it->second->tex)) return true;
++    return false;
++}
++
++void TextureCache::KeepFull(uint64_t address, const char* why) {
++    if (!HalfTargetsOn()) return;
++    TimedLock lk(mutex_);
++    auto range = entries_.equal_range(address);
++    for (auto it = range.first; it != range.second; ++it)
++        if (it->second->kind != Entry::Sampled) FullSizeLocked(it->second, why);
++    if (keep_full_.insert(address).second && keep_full_.size() <= 64)
++        fprintf(stderr, "[gnm-540p] 0x%llx stays full size: %s\n", (unsigned long long)address, why);
++}
++
++TextureCache::HalfStats TextureCache::GetHalfStats() const {
++    HalfStats s;
++    TimedLock lk(mutex_);
++    s.full = (uint32_t)keep_full_.size();
++    for (const auto& kv : entries_) s.half += kv.second->kind != Entry::Sampled && IsHalfTarget(kv.second->tex);
++    return s;
++}
++
+ void TextureCache::RetireLocked(id<MTLTexture> t) {
+     if (!t) return;
+     retired_.push_back(t);
+@@ -3384,7 +3490,11 @@ void TextureCache::TrackLocked(const Entry* e, int sign) {
      if (sampled) sampled_ranges_dirty_ = true;
      else {
          ++gpu_version_;
@@ -10679,7 +11732,7 @@ index fcc3869..3f7b623 100644
      }
      std::atomic<uint64_t>& count = sampled ? sampled_count_ : gpu_count_;
      std::atomic<uint64_t>& bytes = sampled ? sampled_bytes_ : gpu_bytes_;
-@@ -3649,14 +3678,14 @@ bool TextureCache::UploadLockedImpl(Entry* e) {
+@@ -3649,14 +3759,40 @@ bool TextureCache::UploadLockedImpl(Entry* e) {
      if (!linear || avail < upload_size) {
          lin.resize(upload_size);
          if (!DetileSurface(e->surf, e->layout, upload, (size_t)avail, lin.data(),
@@ -10687,6 +11740,32 @@ index fcc3869..3f7b623 100644
 +                          lin.size(), e->dropped, e->levels - e->dropped, true)) return false;
          upload = lin.data();
      }
++    if (IsHalfTarget(e->tex)) { // every second texel of every second row
++        const MipLayout& ml = e->layout.mips[0];
++        const uint32_t w = e->width / 2, h = e->height / 2, row = w * bpe;
++        std::vector<uint8_t> half((size_t)row * h);
++        const uint8_t* src = upload + ml.offset;
++        for (uint32_t y = 0; y < h; ++y)
++            for (uint32_t x = 0; x < w; ++x)
++                memcpy(half.data() + (size_t)y * row + (size_t)x * bpe,
++                       src + ((size_t)y * 2 * ml.pitch + (size_t)x * 2) * bpe, bpe);
++        if (e->tex.storageMode == MTLStorageModePrivate) {
++            id<MTLBuffer> stg = [device_ newBufferWithBytes:half.data() length:half.size() options:MTLResourceStorageModeShared];
++            id<MTLCommandBuffer> cb = [queue_ commandBuffer];
++            id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
++            if (!stg || !bl) return false;
++            [bl copyFromBuffer:stg sourceOffset:0 sourceBytesPerRow:row sourceBytesPerImage:0 sourceSize:MTLSizeMake(w, h, 1)
++                     toTexture:e->tex destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
++            [bl endEncoding];
++            [cb commit];
++        } else {
++            [e->tex replaceRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0 withBytes:half.data() bytesPerRow:row];
++        }
++        stats.uploads++;
++        stats.upload_bytes += half.size();
++        e->dirty = false;
++        return true;
++    }
      const bool is3d = e->tex_type == MTLTextureType3D;
      bool complete = true;
      id<MTLBuffer> priv_stg = nil;
@@ -10696,7 +11775,7 @@ index fcc3869..3f7b623 100644
      if (e->tex.storageMode == MTLStorageModePrivate) {
          if (!queue_) return false;
          priv_stg = [device_ newBufferWithBytes:upload length:upload_size options:MTLResourceStorageModeShared];
-@@ -3665,7 +3694,7 @@ bool TextureCache::UploadLockedImpl(Entry* e) {
+@@ -3665,7 +3801,7 @@ bool TextureCache::UploadLockedImpl(Entry* e) {
          priv_bl = [priv_cb blitCommandEncoder];
          if (!priv_bl) return false;
      }
@@ -10705,7 +11784,7 @@ index fcc3869..3f7b623 100644
          const MipLayout& ml = e->layout.mips[m];
          const uint32_t w = std::max(1u, e->width >> m), h = std::max(1u, e->height >> m);
          const uint32_t row = ml.pitch * bpe;               // elements -> bytes (blocks for BCn)
-@@ -3741,7 +3770,7 @@ bool TextureCache::UploadLockedImpl(Entry* e) {
+@@ -3741,7 +3877,7 @@ bool TextureCache::UploadLockedImpl(Entry* e) {
              layers = std::min<uint32_t>(layers, (uint32_t)tex_slices);
              for (uint32_t s = 0; s < layers; ++s) {
                  [e->tex replaceRegion:MTLRegionMake2D(0, 0, w, copy_h)
@@ -10714,7 +11793,85 @@ index fcc3869..3f7b623 100644
                                  slice:s
                              withBytes:upload + ml.offset + (size_t)s * img
                            bytesPerRow:row
-@@ -4293,6 +4322,7 @@ id<MTLTexture> TextureCache::GetTextureImpl(const ImageDesc& img, const uint64_t
+@@ -3880,6 +4016,13 @@ bool TextureCache::UpgradeEntryUsageLocked(Entry* e, MTLTextureUsage needed) {
+         [bl endEncoding];
+         [cb commit];
+     }
++    if (IsHalfTarget(e->tex)) MarkHalfTarget(t);
++    ReplaceTextureLocked(e, t);
++    e->atomic = td.usage & MTLTextureUsageShaderAtomic;
++    return true;
++}
++
++void TextureCache::ReplaceTextureLocked(Entry* e, id<MTLTexture> t) {
+     ReleaseTextureLocked(AliasCopy(e));
+     e->alias = nil;
+     e->alias_key = 0;
+@@ -3889,10 +4032,24 @@ bool TextureCache::UpgradeEntryUsageLocked(Entry* e, MTLTextureUsage needed) {
+     RetireLocked(e->tex);
+     TrackLocked(e, -1);
+     e->tex = t;
+-    e->atomic = td.usage & MTLTextureUsageShaderAtomic;
+     e->alloc_bytes = (uint64_t)t.allocatedSize;
+     TrackLocked(e, +1);
+-    return true;
++}
++
++// The entry's half-size texture replaced by one of the full size with the same picture.
++void TextureCache::FullSizeLocked(Entry* e, const char*) {
++    if (!IsHalfTarget(e->tex)) return;
++    MTLTextureDescriptor* td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:e->tex.pixelFormat
++                                                                                  width:e->width
++                                                                                 height:e->height
++                                                                              mipmapped:NO];
++    td.storageMode = e->tex.storageMode;
++    td.usage = e->tex.usage;
++    id<MTLTexture> t = NewTextureLocked(td);
++    if (!t) return;
++    if (copy_hook_.to_full) copy_hook_.to_full(copy_hook_.ctx, e->tex, t);
++    ReplaceTextureLocked(e, t);
++    e->generation++;
+ }
+ 
+ void TextureCache::EnsureColorTargetUsage(const ImageDesc& img, bool is_storage) {
+@@ -4214,18 +4371,22 @@ id<MTLTexture> TextureCache::GetTextureImpl(const ImageDesc& img, const uint64_t
+         }
+         // different dimensions: copy the overlapping region into a sampled texture, then a newer
+         // prefix surface's rows over it
++        const uint32_t half = IsHalfTarget(e->tex) ? 1 : 0; // a half-size target is copied into a half-size texture
++        const auto texels = [half](uint32_t n) { return std::max(1u, n >> half); };
++        if (prefix && (IsHalfTarget(prefix->tex) ? 1u : 0u) != half) prefix = nullptr;
+         const void* prefix_tex = prefix ? (__bridge const void*)prefix->tex : nullptr;
+-        if (!e->alias || e->alias_generation != e->generation || e->alias.width != width ||
+-            e->alias.height != height || e->alias.pixelFormat != (MTLPixelFormat)img.pixel.mtl_format ||
++        if (!e->alias || e->alias_generation != e->generation || e->alias.width != texels(width) ||
++            e->alias.height != texels(height) || e->alias.pixelFormat != (MTLPixelFormat)img.pixel.mtl_format ||
+             e->alias_prefix != prefix_tex || (prefix && e->alias_prefix_generation != prefix->generation)) {
+             MTLTextureDescriptor* td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:(MTLPixelFormat)e->mtl_format
+-                                                                                          width:width
+-                                                                                         height:height
++                                                                                          width:texels(width)
++                                                                                         height:texels(height)
+                                                                                       mipmapped:NO];
+             td.usage = MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView;
+             td.storageMode = MTLStorageModePrivate;
+             id<MTLTexture> copy = NewTextureLocked(td);
+-            const MTLSize sz = MTLSizeMake(std::min(width, e->width), std::min(height, e->height), 1);
++            if (half) MarkHalfTarget(copy);
++            const MTLSize sz = MTLSizeMake(texels(std::min(width, e->width)), texels(std::min(height, e->height)), 1);
+             if (copy_hook_.copy) {
+                 copy_hook_.copy(copy_hook_.ctx, e->tex, copy, sz);
+             } else {
+@@ -4244,7 +4405,7 @@ id<MTLTexture> TextureCache::GetTextureImpl(const ImageDesc& img, const uint64_t
+                 [cb commit];
+             }
+             if (prefix) {
+-                const MTLSize psz = MTLSizeMake(std::min(width, prefix->width), std::min(height, prefix->height), 1);
++                const MTLSize psz = MTLSizeMake(texels(std::min(width, prefix->width)), texels(std::min(height, prefix->height)), 1);
+                 if (copy_hook_.copy) {
+                     copy_hook_.copy(copy_hook_.ctx, prefix->tex, copy, psz);
+                 } else {
+@@ -4293,6 +4454,7 @@ id<MTLTexture> TextureCache::GetTextureImpl(const ImageDesc& img, const uint64_t
          up->bytes_per_block = pf.bytes_per_block;
          up->block_width = pf.block_width ? pf.block_width : 1;
          up->block_height = pf.block_height ? pf.block_height : 1;
@@ -10722,7 +11879,7 @@ index fcc3869..3f7b623 100644
          e->dirty = false;
          e->gpu_upload_epoch = gpu_epochs[1];
          stats.uploads++;
-@@ -4377,6 +4407,7 @@ id<MTLTexture> TextureCache::GetTextureImpl(const ImageDesc& img, const uint64_t
+@@ -4377,6 +4539,7 @@ id<MTLTexture> TextureCache::GetTextureImpl(const ImageDesc& img, const uint64_t
      e->layers = layers;
      e->samples = img.num_samples;
      e->swizzle = img.view_swizzle;
@@ -10730,7 +11887,7 @@ index fcc3869..3f7b623 100644
      e->surf = sd;
      e->dfmt = img.dfmt;
      e->nfmt = img.nfmt;
-@@ -4386,10 +4417,10 @@ id<MTLTexture> TextureCache::GetTextureImpl(const ImageDesc& img, const uint64_t
+@@ -4386,10 +4549,10 @@ id<MTLTexture> TextureCache::GetTextureImpl(const ImageDesc& img, const uint64_t
      MTLTextureDescriptor* td = [MTLTextureDescriptor new];
      td.textureType = (MTLTextureType)img.mtl_texture_type;
      td.pixelFormat = (MTLPixelFormat)img.pixel.mtl_format;
@@ -10744,7 +11901,49 @@ index fcc3869..3f7b623 100644
      td.sampleCount = msaa ? img.num_samples : 1;
      if (img.mtl_texture_type == MTLTextureTypeCube) td.arrayLength = 1;
      else if (img.mtl_texture_type == MTLTextureTypeCubeArray) td.arrayLength = std::max(1u, layers / 6);
-@@ -4634,6 +4665,20 @@ id<MTLTexture> TextureCache::GetDepthTarget(const DepthTarget& db, id<MTLTexture
+@@ -4518,9 +4681,10 @@ id<MTLTexture> TextureCache::GetColorTarget(const ColorTarget& cb, bool load_fro
+                                      : (layers > 1 ? MTLTextureType2DArray : MTLTextureType2D);
+     MTLTextureDescriptor* td = [MTLTextureDescriptor new];
+     td.textureType = (MTLTextureType)e->tex_type;
++    const bool half = HalfSizeLocked(cb.address, w, h, layers, cb.num_samples, cb.mtl_format) == HalfSize::Half;
+     td.pixelFormat = (MTLPixelFormat)cb.mtl_format;
+-    td.width = w;
+-    td.height = h;
++    td.width = half ? w / 2 : w;
++    td.height = half ? h / 2 : h;
+     td.arrayLength = layers;
+     td.sampleCount = cb.num_samples;
+     const bool large_gpu_rt = cb.num_samples > 1 || (uint64_t)w * h >= 256 * 256;
+@@ -4530,6 +4694,7 @@ id<MTLTexture> TextureCache::GetColorTarget(const ColorTarget& cb, bool load_fro
+                       MTLTextureUsagePixelFormatView);
+     td.storageMode = large_gpu_rt ? MTLStorageModePrivate : SharedOrManaged(device_);
+     e->tex = NewTextureLocked(td);
++    if (half) MarkHalfTarget(e->tex);
+     if (!e->tex) {
+         DropEntryLocked(e); // nothing created yet: reports nothing
+         return nil;
+@@ -4611,9 +4776,10 @@ id<MTLTexture> TextureCache::GetDepthTarget(const DepthTarget& db, id<MTLTexture
+     MTLTextureDescriptor* td = [MTLTextureDescriptor new];
+     td.textureType = db.num_samples > 1 ? MTLTextureType2DMultisample
+                                         : (db.num_slices > 1 ? MTLTextureType2DArray : MTLTextureType2D);
++    const bool half = HalfSizeLocked(addr, dw, dh, db.num_slices, db.num_samples, db.mtl_format) == HalfSize::Half;
+     td.pixelFormat = (MTLPixelFormat)db.mtl_format;
+-    td.width = dw;
+-    td.height = dh;
++    td.width = half ? dw / 2 : dw;
++    td.height = half ? dh / 2 : dh;
+     td.arrayLength = db.num_samples > 1 ? 1 : db.num_slices;
+     td.sampleCount = db.num_samples;
+     td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead |
+@@ -4622,6 +4788,7 @@ id<MTLTexture> TextureCache::GetDepthTarget(const DepthTarget& db, id<MTLTexture
+                     : 0);
+     td.storageMode = MTLStorageModePrivate; // depth contents are not loaded from guest memory
+     e->tex = NewTextureLocked(td);
++    if (half) MarkHalfTarget(e->tex);
+     if (!e->tex) {
+         DropEntryLocked(e); // nothing created yet: reports nothing
+         return nil;
+@@ -4634,6 +4801,20 @@ id<MTLTexture> TextureCache::GetDepthTarget(const DepthTarget& db, id<MTLTexture
      return TouchLocked(e), e->tex;
  }
  
@@ -10765,7 +11964,7 @@ index fcc3869..3f7b623 100644
  void TextureCache::InvalidateRange(uint64_t addr, uint64_t size, bool include_rts, uint64_t write_epoch) {
      // Whole-memory submission polling (OnSubmit): advance the submission epoch in O(1) without
      // locking or walking every entry. Bound sampled textures lazily check their guest-memory
-@@ -4652,18 +4697,7 @@ void TextureCache::InvalidateRange(uint64_t addr, uint64_t size, bool include_rt
+@@ -4652,18 +4833,7 @@ void TextureCache::InvalidateRange(uint64_t addr, uint64_t size, bool include_rt
          stats.invalidations++;
      };
      if (!include_rts) {
@@ -10785,7 +11984,7 @@ index fcc3869..3f7b623 100644
          auto it = std::lower_bound(sampled_ranges_.begin(), sampled_ranges_.end(), end,
                                     [](const auto& range, uint64_t v) { return range.first->address < v; });
          while (it != sampled_ranges_.begin() && (--it)->second > addr) {
-@@ -4707,35 +4741,34 @@ void TextureCache::InvalidateWrites(std::vector<WriteRange>& w) {
+@@ -4707,38 +4877,40 @@ void TextureCache::InvalidateWrites(std::vector<WriteRange>& w) {
              w[n++] = w[i];
      }
      w.resize(n);
@@ -10836,8 +12035,15 @@ index fcc3869..3f7b623 100644
 +    if (!MayOwn(address)) return nil;
      TimedLock lk(mutex_);
      const Entry* e = LastWrittenLocked(address, Entry::Color,
-                                        [&](const Entry* c) { return c->tex.width == width && c->tex.height == height; });
-@@ -4829,12 +4862,14 @@ id<MTLTexture> TextureCache::FindDepthSibling(const DepthTarget& db, id<MTLTextu
+-                                       [&](const Entry* c) { return c->tex.width == width && c->tex.height == height; });
++                                       [&](const Entry* c) {
++                                           const uint32_t half = IsHalfTarget(c->tex) ? 1 : 0;
++                                           return c->tex.width << half == width && c->tex.height << half == height;
++                                       });
+     return e ? (TouchLocked(e), e->tex) : nil;
+ }
+ 
+@@ -4829,12 +5001,14 @@ id<MTLTexture> TextureCache::FindDepthSibling(const DepthTarget& db, id<MTLTextu
  }
  
  id<MTLTexture> TextureCache::FindDepthTarget(uint64_t address) const {
@@ -10852,7 +12058,7 @@ index fcc3869..3f7b623 100644
      TimedLock lk(mutex_);
      const Entry* e = LastWrittenLocked(address, Entry::Depth,
                                         [&](const Entry* c) { return c->tex.sampleCount == std::max(1u, samples); });
-@@ -4842,7 +4877,7 @@ id<MTLTexture> TextureCache::FindDepthTarget(uint64_t address, uint32_t samples)
+@@ -4842,7 +5016,7 @@ id<MTLTexture> TextureCache::FindDepthTarget(uint64_t address, uint32_t samples)
  }
  
  bool TextureCache::DepthHoldsImage(const ImageDesc& img) const {
@@ -10861,6 +12067,48 @@ index fcc3869..3f7b623 100644
      TimedLock lk(mutex_);
      const auto extent = [&](const Entry* c) { return c->width >= img.width && c->height >= img.height; };
      const Entry* d = LastWrittenLocked(img.address, Entry::Depth, [&](const Entry* c) {
+@@ -4888,6 +5062,12 @@ bool TextureCache::CloneGpuTexture(uint64_t src_addr, uint64_t dst_addr, uint64_
+         if (e->kind == s->kind && e->tex && e->mtl_format == s->mtl_format && e->width == s->width &&
+             e->height == s->height && e->layers == s->layers && e->samples == s->samples &&
+             e->tex.textureType == s->tex.textureType) {
++            if (IsHalfTarget(e->tex) != IsHalfTarget(s->tex)) { // both full size
++                FullSizeLocked(e, "copy");
++                FullSizeLocked(s, "copy");
++                keep_full_.insert(src_addr);
++                keep_full_.insert(dst_addr);
++            }
+             d = e;
+             break;
+         }
+@@ -4916,6 +5096,7 @@ bool TextureCache::CloneGpuTexture(uint64_t src_addr, uint64_t dst_addr, uint64_
+         td.usage = s->tex.usage;
+         td.storageMode = s->tex.storageMode;
+         d->tex = NewTextureLocked(td);
++        if (IsHalfTarget(s->tex)) MarkHalfTarget(d->tex);
+         if (!d->tex) {
+             DropEntryLocked(d);
+             return false;
+@@ -5466,9 +5647,10 @@ id<MTLTexture> TextureCache::GetStorageTexture(const ImageDesc& img, bool guest_
+     e->tex_type = is3d ? MTLTextureType3D : (layers > 1 ? MTLTextureType2DArray : MTLTextureType2D);
+     MTLTextureDescriptor* td = [MTLTextureDescriptor new];
+     td.textureType = (MTLTextureType)e->tex_type;
++    const bool half = !is3d && HalfSizeLocked(img.address, width, height, layers, 1, e->mtl_format) == HalfSize::Half;
+     td.pixelFormat = (MTLPixelFormat)e->mtl_format;
+-    td.width = width;
+-    td.height = height;
++    td.width = half ? width / 2 : width;
++    td.height = half ? height / 2 : height;
+     td.depth = depth;
+     td.arrayLength = layers;
+     td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite |
+@@ -5476,6 +5658,7 @@ id<MTLTexture> TextureCache::GetStorageTexture(const ImageDesc& img, bool guest_
+     e->atomic = AtomicUsage(e->mtl_format) != 0;
+     td.storageMode = SharedOrManaged(device_);
+     e->tex = NewTextureLocked(td);
++    if (half) MarkHalfTarget(e->tex);
+     if (!e->tex) {
+         DropEntryLocked(e); // nothing created yet: reports nothing
+         return nil;
 diff --git a/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_thread_watch.h b/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_thread_watch.h
 new file mode 100644
 index 0000000..6d4c06d
@@ -11028,6 +12276,36 @@ index 0000000..6d4c06d
 +};
 +
 +} // namespace ps4gnm
+diff --git a/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_util_passes.mm b/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_util_passes.mm
+index a2febd1..9ad613d 100644
+--- a/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_util_passes.mm
++++ b/pkg/runtime/modules/libSceGnmDriver/ps4_gnm_util_passes.mm
+@@ -350,6 +350,25 @@ fragment float4 present_fs(VOut in [[stage_in]], texture2d<float> src [[texture(
+     p = min(p, uint2(src.get_width() - 1, src.get_height() - 1));
+     return float4(src.read(p).rgb, 1.0);
+ }
++// 540p (IsHalfTarget): a target copied into a texture of twice (full_*) or half (half_*) its size.
++fragment float4 full_f(VOut in [[stage_in]], texture2d<float> src [[texture(0)]]) { return src.read(uint2(in.pos.xy) / 2); }
++fragment uint4 full_u(VOut in [[stage_in]], texture2d<uint> src [[texture(0)]]) { return src.read(uint2(in.pos.xy) / 2); }
++fragment int4 full_i(VOut in [[stage_in]], texture2d<int> src [[texture(0)]]) { return src.read(uint2(in.pos.xy) / 2); }
++fragment DepthOut full_d(VOut in [[stage_in]], depth2d<float> src [[texture(0)]]) { return {src.read(uint2(in.pos.xy) / 2)}; }
++fragment StencilOut full_s(VOut in [[stage_in]], texture2d<uint> src [[texture(0)]]) { return {src.read(uint2(in.pos.xy) / 2).r}; }
++fragment float4 half_f(VOut in [[stage_in]], texture2d<float> src [[texture(0)]]) { return src.read(uint2(in.pos.xy) * 2); }
++fragment uint4 half_u(VOut in [[stage_in]], texture2d<uint> src [[texture(0)]]) { return src.read(uint2(in.pos.xy) * 2); }
++fragment int4 half_i(VOut in [[stage_in]], texture2d<int> src [[texture(0)]]) { return src.read(uint2(in.pos.xy) * 2); }
++// present_fs and present_linear_fs of a half-size display buffer, smoothly enlarged
++static float3 enlarged(float2 pos, texture2d<float> src) {
++    constexpr sampler s(filter::linear, address::clamp_to_edge);
++    return src.sample(s, pos / (2.0 * float2(src.get_width(), src.get_height()))).rgb;
++}
++fragment float4 present_half_fs(VOut in [[stage_in]], texture2d<float> src [[texture(0)]]) { return float4(enlarged(in.pos.xy, src), 1.0); }
++fragment float4 present_half_linear_fs(VOut in [[stage_in]], texture2d<float> src [[texture(0)]]) {
++    const float3 c = saturate(enlarged(in.pos.xy, src));
++    return float4(select(1.055 * pow(c, 1.0 / 2.4) - 0.055, 12.92 * c, c <= 0.0031308), 1.0);
++}
+ // A display buffer with linear values: the display applies the sRGB curve.
+ fragment float4 present_linear_fs(VOut in [[stage_in]], texture2d<float> src [[texture(0)]]) {
+     uint2 p = uint2(in.pos.xy);
 diff --git a/pkg/runtime/modules/libSceIme/ps4_ime_ui.m b/pkg/runtime/modules/libSceIme/ps4_ime_ui.m
 index 3505336..4d06348 100644
 --- a/pkg/runtime/modules/libSceIme/ps4_ime_ui.m

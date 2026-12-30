@@ -108,6 +108,7 @@ static void Shot(UIView* view, NSString* name) {
   port_settings::Apply();
   XCTAssertEqual(port_settings::GraphicsPreset(), 0);
   XCTAssertEqualObjects(Env("PS4_FPS_LIMIT"), @"30");
+  XCTAssertEqualObjects(Env("PS4_GNM_HALF_TARGETS"), @"1");
   XCTAssertEqualObjects(Env("PS4_UPSCALE"), @"off");
   XCTAssertEqualObjects(Env("PS4_MAX_ANISO"), @"1");
   XCTAssertEqualObjects(Env("PS4_GNM_TEX_DROP_MIPS"), @"1");
@@ -117,6 +118,7 @@ static void Shot(UIView* view, NSString* name) {
   port_settings::SetGraphicsPreset(2);
   port_settings::Apply();
   XCTAssertEqualObjects(Env("PS4_FPS_LIMIT"), @"60");
+  XCTAssertEqualObjects(Env("PS4_GNM_HALF_TARGETS"), @"0");
   XCTAssertEqualObjects(Env("PS4_UPSCALE"), @"metalfx");
   XCTAssertNil(Env("PS4_MAX_ANISO"));
   XCTAssertEqualObjects(Env("PS4_GNM_TEX_DROP_MIPS"), @"0");

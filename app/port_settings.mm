@@ -47,6 +47,7 @@ constexpr Choice kUpscaling[] = {{"Off", "off"}, {"MetalFX", "metalfx"}};
 constexpr Choice kLanguage[] = {{"English", "1"}, {"Español", "20"}, {"Français", "22"}, {"Português", "17"}};
 constexpr Choice kSwitch[] = {{"Off", "0"}, {"On", "1"}};
 constexpr Choice kFrameRate[] = {{"30 FPS", "30"}, {"60 FPS", "60"}};
+constexpr Choice kResolution[] = {{"540p", "1"}, {"1080p", "0"}};
 constexpr Choice kFiltering[] = {{"Off", "1"}, {"4×", "4"}, {"Game", "-"}};
 constexpr Choice kTextures[] = {{"Half", "1"}, {"Full", "0"}};
 constexpr Choice kMemory[] = {{"Save", "320 2500"}, {"Normal", "- -"}};
@@ -54,6 +55,8 @@ constexpr Choice kMemory[] = {{"Save", "320 2500"}, {"Normal", "- -"}};
 constexpr const char* kFPS = "TLOU_FPS";  // drawn by the app
 constexpr Option kGraphics[] = {
     {"Frame rate", "30 FPS halves the work each second and keeps the device cooler.", "PS4_FPS_LIMIT", kFrameRate, 1},
+    {"Resolution", "540p draws a quarter of the pixels: much lighter, softer, and still experimental.",
+     "PS4_GNM_HALF_TARGETS", kResolution, 1},
     {"Upscaling", "MetalFX makes the picture sharper on the display. Off is lighter.", "PS4_UPSCALE", kUpscaling, 1},
     {"Texture filtering", "Sharper floors and walls at an angle. Off is lighter.", "PS4_MAX_ANISO", kFiltering, 2},
     {"Texture size", "Half uses about a quarter of the memory for large textures and looks a little softer.",
@@ -65,9 +68,9 @@ constexpr Option kGraphics[] = {
     {"Game language", "Used when your copy includes that language.", "PS4_LANG", kLanguage, 0},
 };
 // The first options of kGraphics, in order: the choice each preset takes. All use PS4 mode.
-constexpr int kPresetOptions = 6;
+constexpr int kPresetOptions = 7;
 constexpr const char* kPresetNames[] = {"Low", "Balanced", "High"};
-constexpr int kPresets[][kPresetOptions] = {{0, 0, 0, 0, 0, 0}, {1, 0, 1, 0, 0, 0}, {1, 1, 2, 1, 1, 0}};
+constexpr int kPresets[][kPresetOptions] = {{0, 0, 0, 0, 0, 0, 0}, {1, 1, 0, 1, 0, 0, 0}, {1, 1, 1, 2, 1, 1, 0}};
 constexpr Option kVibration = {"Vibration", "", "PS4_VIBRATION", kSwitch, 1};
 
 NSUserDefaults* Defaults() { return NSUserDefaults.standardUserDefaults; }
@@ -250,7 +253,7 @@ NSArray<UIView*>* GraphicsRows() {
     [rows addObject:OptionRow(kGraphics[i], ^{ weakPreset.selectedSegmentIndex = GraphicsPreset(); }, &made)];
     if (i < kPresetOptions) [controls addPointer:(__bridge void*)made];
   }
-  [rows addObject:Note(@"The game always draws at 1080p. Changes apply the next time you press PLAY.")];
+  [rows addObject:Note(@"If the picture looks wrong at 540p, choose 1080p. Changes apply the next time you press PLAY.")];
   return rows;
 }
 
